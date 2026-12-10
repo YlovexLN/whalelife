@@ -83,11 +83,11 @@ docker compose logs -f   # 首次启动会打印一次控制台访问密码
 
 - `plugin-uninstall-backups/`：卸载插件时保留的备份，控制台里可以再取回；
 - `plugin-uninstall-pending/`、替换日志：卸载或更新中断后的恢复记录，下次启动会据此收尾；
-- `official-packages/`：官方包下载缓存，删掉只是要重新下载。
+- `official-packages/`：官方包下载缓存，同时是插件安装/更新的事务目录。除了下载产物 `<sha256>.wlpkg.gz`，`updating-<插件路径>/` 里还有 `transaction.json`、`candidate/`、`original/`、`trial/` 等用于回滚和续跑的材料，`update-dependencies-*.json` 记录依赖更新的进度。安装或更新中断时整目录删除会把恢复所需材料一起删掉，**请保留整个目录**，不要按“缓存”清理。
 
 目录不用先建，也不用 `sudo chown`：容器先以 root 起步，把 `./data` 下的属主统一对齐到 uid 1000，再用 `su-exec` 降到 node 重新执行自己，应用进程始终不是 root。宿主机目录是 root 属主也能直接 `docker compose up -d`。
 
-想让容器全程以 root 运行（不降权），给服务加 `WHALELIFE_RUN_AS: "root"`。
+想让容器全程以 root 运行（不降权），给服务加 `WHALELIFE_RUN_AS: "root"`。这时程序文件仍然会在每次启动时按镜像指纹同步进 `/app`，只是容器里新建的文件归 root；之后要切回默认模式，入口脚本会把程序文件与数据目录的属主重新对齐到 uid 1000。
 
 备份直接打包宿主目录（程序文件也在里面，体积会大一些；只想留数据可以排除 `core`、`market`、`docker`、`node_modules` 和 `package*.json`）：
 

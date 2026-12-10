@@ -4,8 +4,9 @@
 # Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 #
 # 容器入口：
-#   1. 以 root 起步时，把镜像里的程序文件同步进数据卷（只有镜像变化时才做）；
-#   2. 把数据目录属主对齐到 node，再用 su-exec 降到 uid 1000 重新执行自己；
+#   1. 以 root 起步时，把镜像里的程序文件同步进数据卷（只有镜像变化时才做；两种运行模式都做）；
+#   2. 默认把程序与数据目录的属主对齐到 node，再用 su-exec 降到 uid 1000 重新执行自己；
+#      WHALELIFE_RUN_AS=root 时跳过这一步，程序照常同步，应用进程保持 root；
 #   3. 初始化配置，最后把 PID 1 交给应用进程（exec，信号能直达 Node）。
 #
 # 数据卷 /app 同时是运行根目录：主干安装插件要在 plugins/ 与 .artifacts/ 之间建硬链接，
@@ -32,22 +33,28 @@ sync_program() {
     rm -rf "$ROOT/.outgoing"
   done
   cp "$PROGRAM/.program-stamp" "$ROOT/.program-stamp"
-  chown -R node:node "$ROOT"
 }
 
-if [ "$(id -u)" = "0" ] && [ "${WHALELIFE_RUN_AS:-node}" != "root" ]; then
+# 程序同步与运行模式无关：root 模式同样要把镜像里的程序文件放进卷。
+# 否则空卷首启时卷里没有 core/ 与 config.example.json，初始化配置直接失败；
+# 已有卷换镜像时也会跳过复制，继续运行卷里的旧程序。
+if [ "$(id -u)" = "0" ]; then
   sync_program
   cd "$ROOT"
   mkdir -p $DATA_DIRS
-  # bind mount 的目录由宿主机创建，属主常常是 root；镜像里的程序文件归 node。
-  # 统一修正属主后在 uid 1000 下重新执行自己，宿主机就不必再手动 chown。
-  for dir in $DATA_DIRS; do
-    if [ -n "$(find "$dir" ! -user node -print -quit 2>/dev/null)" ]; then
-      chown -R node:node "$dir" 2>/dev/null \
-        || echo "[whalelife] 警告：无法修正 $dir 的属主，若是只读挂载请检查宿主机目录" >&2
-    fi
-  done
-  exec su-exec node "$0" "$@"
+  if [ "${WHALELIFE_RUN_AS:-node}" != "root" ]; then
+    # bind mount 的目录由宿主机创建，属主常常是 root；镜像里的程序文件归 node。
+    # 统一修正属主后在 uid 1000 下重新执行自己，宿主机就不必再手动 chown。
+    # 程序文件也一起核对：从 root 模式切回默认模式时属主会留在 root。
+    for item in $DATA_DIRS $PROGRAM_ENTRIES .program-stamp; do
+      if [ -n "$(find "$item" ! -user node -print -quit 2>/dev/null)" ]; then
+        chown -R node:node "$item" 2>/dev/null \
+          || echo "[whalelife] 警告：无法修正 $item 的属主，若是只读挂载请检查宿主机目录" >&2
+      fi
+    done
+    exec su-exec node "$0" "$@"
+  fi
+  echo "[whalelife] WHALELIFE_RUN_AS=root：跳过降权，应用进程以 root 运行" >&2
 fi
 
 cd "$ROOT"
