@@ -60,29 +60,34 @@ docker compose logs -f   # 首次启动会打印一次控制台访问密码
 
 ## 数据卷
 
-| 卷 | 容器内路径 | 内容 |
+数据默认落在宿主机的 `./data` 下（相对 `docker-compose.yml` 所在目录），容器里对应五个子目录：
+
+| 宿主机路径 | 容器内路径 | 内容 |
 | --- | --- | --- |
-| `config` | `/app/config` | 模型连接、模型条目、人格索引、控制台设置（含访问密码） |
-| `memory` | `/app/memory` | 人格文件、共享/独立事实、会话与原始经历 |
-| `logs` | `/app/logs` | 运行日志与执行档案 |
-| `plugins` | `/app/plugins` | 已安装插件及其 `data/` |
-| `backups` | `/app/backups` | 记忆备份与恢复快照 |
+| `./data/config` | `/app/config` | 模型连接、模型条目、人格索引、控制台设置（含访问密码） |
+| `./data/memory` | `/app/memory` | 人格文件、共享/独立事实、会话与原始经历 |
+| `./data/logs` | `/app/logs` | 运行日志与执行档案 |
+| `./data/plugins` | `/app/plugins` | 已安装插件及其 `data/` |
+| `./data/backups` | `/app/backups` | 记忆备份与恢复快照 |
 
-`/` 下的 `.artifacts`（插件下载缓存）和 `.whalelife-updates`（本体自更新记录）没有挂出来，重建容器即丢弃，不影响业务数据。
+**只能挂这五个子目录，不要写成 `./data:/app`**：`/app` 是镜像里的整个程序目录（`core/`、`market/`、`docker/`、`node_modules/`、`package.json`），bind mount 会把它整个盖住，`/app/docker/entrypoint.sh` 直接找不到，容器起不来；就算手工把程序拷进去，换新镜像也不会生效。
 
-备份任意一个卷（卷名以 `docker volume ls` 为准，Compose 默认加项目名前缀）：
-
-```bash
-docker run --rm -v whalelife_config:/data -v "$PWD":/backup alpine \
-  tar czf /backup/whalelife-config.tgz -C /data .
-```
-
-想改成宿主机目录，把 `docker-compose.yml` 里的命名卷换成 `./data/...`，并先把目录属主对齐到容器用户（uid/gid 1000）：
+首次启动前先建目录并对齐属主——容器以 uid/gid 1000 运行，属主不对会让 `entrypoint.sh` 建目录时 permission denied 后退出（Docker Desktop 在 Windows/macOS 上由虚拟机处理属主，`chown` 可跳过）：
 
 ```bash
 mkdir -p data/config data/memory data/logs data/plugins data/backups
 sudo chown -R 1000:1000 data
 ```
+
+`/` 下的 `.artifacts`（插件下载缓存）和 `.whalelife-updates`（本体自更新记录）没有挂出来，重建容器即丢弃，不影响业务数据。
+
+备份直接打包宿主目录：
+
+```bash
+tar czf whalelife-data-$(date +%Y%m%d).tgz data/
+```
+
+想改回 Docker 命名卷：把 `docker-compose.yml` 里那 5 行 `./data/...` 换成 `config:/app/config` 这种写法，并在文件末尾补回 `volumes:` 下的 `config` / `memory` / `logs` / `plugins` / `backups` 五个空定义。
 
 ## 升级
 
@@ -111,6 +116,8 @@ docker run -d --name whalelife -p 9270:9270 \
 ```
 
 镜像基于 `node:24-alpine`，只安装生产依赖并删除 npm：Node 24 可以直接运行 `core/index.ts`，没有任何编译步骤。
+
+上面的 `docker run` 用的是 Docker 命名卷；想和 `./data` 保持一致，把 `-v whalelife-config:/app/config` 换成 `-v "$PWD/data/config:/app/config"`，其余四个同理（同样需要先 `mkdir -p` 并 `chown 1000:1000`）。
 
 ## 常见问题
 

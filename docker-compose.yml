@@ -4,6 +4,9 @@
 #
 # 使用 GitHub 预编译镜像：docker compose up -d
 # 想从当前源码构建：取消下面 build: . 的注释，然后 docker compose up -d --build
+# 数据落在宿主机 ./data/<子目录>；首次启动前先执行：
+#   mkdir -p data/config data/memory data/logs data/plugins data/backups
+#   sudo chown -R 1000:1000 data   # Docker Desktop（Windows/macOS）可跳过
 services:
   whalelife:
     image: ghcr.io/ylovexln/whalelife:latest
@@ -17,24 +20,12 @@ services:
       # 首次启动会随机生成访问密码并只打印一次；想自己指定就取消下面这行的注释。
       # WHALELIFE_WEB_PASSWORD: "换成你自己的密码"
     volumes:
-      - config:/app/config
-      - memory:/app/memory
-      - logs:/app/logs
-      - plugins:/app/plugins
-      - backups:/app/backups
-      # 想改成宿主机目录，把上面五行换成下面五行，并先执行 chown -R 1000:1000 ./data：
-      # - ./data/config:/app/config
-      # - ./data/memory:/app/memory
-      # - ./data/logs:/app/logs
-      # - ./data/plugins:/app/plugins
-      # - ./data/backups:/app/backups
+      # 只挂数据子目录，不能写成 ./data:/app —— 那会把镜像里的程序本体整个遮掉。
+      - ./data/config:/app/config
+      - ./data/memory:/app/memory
+      - ./data/logs:/app/logs
+      - ./data/plugins:/app/plugins
+      - ./data/backups:/app/backups
     stop_grace_period: 30s
     security_opt:
       - no-new-privileges:true
-
-volumes:
-  config:
-  memory:
-  logs:
-  plugins:
-  backups:

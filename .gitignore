@@ -2,6 +2,7 @@
 docs/
 memory/
 logs/
+/data/
 config/*
 !config/config.example.json
 *.log
