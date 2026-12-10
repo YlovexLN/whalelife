@@ -12,9 +12,9 @@
 | `latest` | 最近的 `v*` 标签 | 跟随最新正式版 |
 | `edge` | `main` 分支最新提交 | 跟随主干，可能不稳定 |
 | `sha-xxxxxxx` | 每次构建 | 精确定位到某次提交 |
-| `0.1.16-beta.1` | `v*` 预发布 tag（版本号带 `-`） | 只产出这一个精确版本号，不动 `latest`、不动 `0.1` |
+| `0.1.16-beta.2` | `v*` 预发布 tag（版本号带 `-`） | 只产出这一个精确版本号，不动 `latest`、不动 `0.1`（`0.1.16-beta.1` 也保留） |
 
-> 上线初期只有 `edge` 和 `sha-xxxxxxx`：推 `main` 不产生任何版本号标签，`0.1.15` / `0.1` / `latest` 只在**正式** `v*` tag（如 `v0.1.16`）上出现；预发布 tag（如 `v0.1.16-beta.1`）只产出它自己的精确版本号。在那之前 `docker-compose.yml` 默认的 `:latest` 还拉不到，请先把镜像标签写成 `:edge`，或用 `docker pull ghcr.io/ylovexln/whalelife:edge` 单独拉取。
+> 正式发布前只有 `edge`、`sha-xxxxxxx` 和预发布版本号：推 `main` 不产生任何正式版本标签，`0.1.15` / `0.1` / `latest` 只在**正式** `v*` tag（如 `v0.1.16`）上出现；预发布 tag 只产出它自己的精确版本号。所以 `docker-compose.yml` 默认用 `:edge`，想固定版本就写 `:0.1.16-beta.2` 这样的具体标签。
 
 GHCR 的包默认是私有的：要么在仓库的 **Packages** 里把该包设为 public，要么先登录再拉取：
 
@@ -44,6 +44,7 @@ docker compose logs -f   # 首次启动会打印一次控制台访问密码
 | `WHALELIFE_WEB_HOST` | `0.0.0.0` | 容器内监听地址；设成 `127.0.0.1` 时端口映射无法访问 |
 | `WHALELIFE_WEB_PORT` | `9270` | 容器内监听端口；改这里要同步改 `ports` 映射 |
 | `WHALELIFE_WEB_PASSWORD` | 首次随机生成 | 控制台访问密码；设置了就以环境变量为准（每次启动写回配置） |
+| `WHALELIFE_RUN_AS` | `node` | 设成 `root` 则不降权，容器全程以 root 运行（默认会降到 uid 1000） |
 
 主干要求「监听非回环地址必须同时开启局域网模式并设置访问密码」，否则拒绝启动；初始化脚本会自动补齐这两项，所以默认配置可以直接跑起来。
 
@@ -72,12 +73,9 @@ docker compose logs -f   # 首次启动会打印一次控制台访问密码
 
 **只能挂这五个子目录，不要写成 `./data:/app`**：`/app` 是镜像里的整个程序目录（`core/`、`market/`、`docker/`、`node_modules/`、`package.json`），bind mount 会把它整个盖住，`/app/docker/entrypoint.sh` 直接找不到，容器起不来；就算手工把程序拷进去，换新镜像也不会生效。
 
-首次启动前先建目录并对齐属主——容器以 uid/gid 1000 运行，属主不对会让 `entrypoint.sh` 建目录时 permission denied 后退出（Docker Desktop 在 Windows/macOS 上由虚拟机处理属主，`chown` 可跳过）：
+目录不用先建，也不用 `sudo chown`：容器先以 root 起步，把 `./data` 下的属主统一对齐到 uid 1000，再用 `su-exec` 降到 node 重新执行自己，应用进程始终不是 root。宿主机目录是 root 属主也能直接 `docker compose up -d`。
 
-```bash
-mkdir -p data/config data/memory data/logs data/plugins data/backups
-sudo chown -R 1000:1000 data
-```
+想让容器全程以 root 运行（不降权），给服务加 `WHALELIFE_RUN_AS: "root"`。
 
 `/` 下的 `.artifacts`（插件下载缓存）和 `.whalelife-updates`（本体自更新记录）没有挂出来，重建容器即丢弃，不影响业务数据。
 
@@ -103,6 +101,7 @@ docker compose up -d
 - 应用只提供明文 HTTP。放到公网请用 Nginx / Caddy 等反向代理并配置 HTTPS。
 - 反代必须保留原始 `Host` 头：控制台按 `Origin` 与 `Host` 判断同源，改写 Host 会让所有请求返回 403。
 - 默认端口 9270；局域网访问需要在宿主机防火墙放行。
+- 直接用 `http://<局域网 IP>:9270` 访问是受支持的：控制台不依赖只有 HTTPS 才提供的浏览器 API，不需要为了它单独上证书。
 - 镜像不内置健康检查，`docker compose ps` 只显示 `Up`（进程在跑）。启动是否正常看 `docker compose logs`，或直接打开控制台确认。
 
 ## 从源码构建
@@ -117,14 +116,15 @@ docker run -d --name whalelife -p 9270:9270 \
 
 镜像基于 `node:24-alpine`，只安装生产依赖并删除 npm：Node 24 可以直接运行 `core/index.ts`，没有任何编译步骤。
 
-上面的 `docker run` 用的是 Docker 命名卷；想和 `./data` 保持一致，把 `-v whalelife-config:/app/config` 换成 `-v "$PWD/data/config:/app/config"`，其余四个同理（同样需要先 `mkdir -p` 并 `chown 1000:1000`）。
+上面的 `docker run` 用的是 Docker 命名卷；想和 `./data` 保持一致，把 `-v whalelife-config:/app/config` 换成 `-v "$PWD/data/config:/app/config"`，其余四个同理（宿主目录的属主由入口脚本自动对齐，不用手动 `chown`）。
 
 ## 常见问题
 
 | 现象 | 处理 |
 | --- | --- |
 | 一直要求登录或提示密码错误 | 密码在 `config/config.json` 的 `web.password`；改完重启容器 |
-| 容器启动后马上退出 | `docker compose logs` 看最后几行；常见原因是 bind mount 属主不是 1000，或 `config.json` 不是合法 JSON |
+| 容器启动后马上退出 | `docker compose logs` 看最后几行；常见原因是数据目录被只读挂载、宿主目录被其他进程占用，或 `config.json` 不是合法 JSON。属主不需要手动改，入口脚本会自己对齐 |
+| 点「新增」后弹窗不动、点了没反应 | `0.1.16-beta.2` 之前的镜像在非安全上下文（`http://<局域网 IP>`）下生成不了 id；升级后强制刷新控制台（Ctrl/Cmd+Shift+R） |
 | 端口被占用 | 改 `ports` 左侧的宿主机端口，例如 `"19270:9270"`，容器内仍是 9270 |
 | 插件装不上 | 插件从 GitHub 下载，容器需要能访问外网 |
 | 想换访问密码 | 设置 `WHALELIFE_WEB_PASSWORD` 后重启容器，或在 `config/config.json` 改 `web.password` |

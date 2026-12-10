@@ -4,12 +4,12 @@
 #
 # 使用 GitHub 预编译镜像：docker compose up -d
 # 想从当前源码构建：取消下面 build: . 的注释，然后 docker compose up -d --build
-# 数据落在宿主机 ./data/<子目录>；首次启动前先执行：
-#   mkdir -p data/config data/memory data/logs data/plugins data/backups
-#   sudo chown -R 1000:1000 data   # Docker Desktop（Windows/macOS）可跳过
+# 数据落在宿主机 ./data/<子目录>；目录不用先建、也不用 sudo chown：
+# 容器以 root 起步，把 data 属主对齐到 uid 1000 后立即降权运行。
 services:
   whalelife:
-    image: ghcr.io/ylovexln/whalelife:latest
+    # latest 只在正式 vX.Y.Z 发布后才存在；预发布期用 edge，想固定版本就写具体版本号。
+    image: ghcr.io/ylovexln/whalelife:edge
     # build: .
     restart: unless-stopped
     ports:
