@@ -1,0 +1,4 @@
+# 容器里直接执行这些脚本，必须是 LF：Windows 检出（core.autocrlf=true）默认会转成 CRLF，
+# 从 Windows 本地构建镜像时入口脚本会因 CRLF 报 "illegal option -"。
+*.sh text eol=lf
+docker/entrypoint.sh text eol=lf

@@ -36,3 +36,6 @@ plugins/**/data/
 *.p12
 *.pfx
 .tmp/
+
+# 构建期生成的程序指纹（镜像里才有）
+.program-stamp

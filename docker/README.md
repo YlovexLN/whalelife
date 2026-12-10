@@ -60,31 +60,42 @@ docker compose logs -f   # 首次启动会打印一次控制台访问密码
 
 ## 数据卷
 
-数据默认落在宿主机的 `./data` 下（相对 `docker-compose.yml` 所在目录），容器里对应五个子目录：
+只有**一个**挂载：宿主机的 `./data` 对应容器里的 `/app`。
 
-| 宿主机路径 | 容器内路径 | 内容 |
-| --- | --- | --- |
-| `./data/config` | `/app/config` | 模型连接、模型条目、人格索引、控制台设置（含访问密码） |
-| `./data/memory` | `/app/memory` | 人格文件、共享/独立事实、会话与原始经历 |
-| `./data/logs` | `/app/logs` | 运行日志与执行档案 |
-| `./data/plugins` | `/app/plugins` | 已安装插件及其 `data/` |
-| `./data/backups` | `/app/backups` | 记忆备份与恢复快照 |
+| 容器内路径 | 内容 |
+| --- | --- |
+| `/app/config` | 模型连接、模型条目、人格索引、控制台设置（含访问密码） |
+| `/app/memory` | 人格文件、共享/独立事实、会话与原始经历 |
+| `/app/logs` | 运行日志与执行档案 |
+| `/app/plugins` | 已安装插件及其 `data/` |
+| `/app/backups` | 记忆备份与恢复快照 |
+| `/app/.artifacts` | 官方包下载缓存、插件卸载备份、中断恢复记录（见下） |
+| `/app/.whalelife-updates` | 本体自更新记录（容器里建议不用，见「升级」） |
 
-**只能挂这五个子目录，不要写成 `./data:/app`**：`/app` 是镜像里的整个程序目录（`core/`、`market/`、`docker/`、`node_modules/`、`package.json`），bind mount 会把它整个盖住，`/app/docker/entrypoint.sh` 直接找不到，容器起不来；就算手工把程序拷进去，换新镜像也不会生效。
+**必须是同一个挂载点，不能拆成 `./data/plugins:/app/plugins` 这样的多个挂载。** 主干有两处依赖同一文件系统：
+
+- 安装、更新、卸载插件时，先把包解到 `.artifacts/official-packages/` 暂存目录，再用硬链接（安装）或改名（卸载）落到 `plugins/` 下。跨挂载点硬链接直接 `EXDEV`，卸载的改名同样失败。
+- 恢复记忆备份时，先把整个 `memory` 目录改名为同级回滚目录，再把校验通过的新目录改名回来。`/app/memory` 若是独立挂载点，移动挂载点会失败。
+
+程序文件不在这个卷里：`core/`、`market/`、`docker/`、`node_modules/`、`package.json` 由镜像提供，容器启动时按程序指纹同步进 `/app`（首次启动日志里会有一行「同步程序文件到数据卷」）。数据卷里同时有程序和数据，但程序每次启动都跟镜像对齐，换镜像就是升级程序。
+
+`.artifacts` 里有用户可见的东西，别当纯缓存随手删：
+
+- `plugin-uninstall-backups/`：卸载插件时保留的备份，控制台里可以再取回；
+- `plugin-uninstall-pending/`、替换日志：卸载或更新中断后的恢复记录，下次启动会据此收尾；
+- `official-packages/`：官方包下载缓存，删掉只是要重新下载。
 
 目录不用先建，也不用 `sudo chown`：容器先以 root 起步，把 `./data` 下的属主统一对齐到 uid 1000，再用 `su-exec` 降到 node 重新执行自己，应用进程始终不是 root。宿主机目录是 root 属主也能直接 `docker compose up -d`。
 
 想让容器全程以 root 运行（不降权），给服务加 `WHALELIFE_RUN_AS: "root"`。
 
-`/` 下的 `.artifacts`（插件下载缓存）和 `.whalelife-updates`（本体自更新记录）没有挂出来，重建容器即丢弃，不影响业务数据。
-
-备份直接打包宿主目录：
+备份直接打包宿主目录（程序文件也在里面，体积会大一些；只想留数据可以排除 `core`、`market`、`docker`、`node_modules` 和 `package*.json`）：
 
 ```bash
 tar czf whalelife-data-$(date +%Y%m%d).tgz data/
 ```
 
-想改回 Docker 命名卷：把 `docker-compose.yml` 里那 5 行 `./data/...` 换成 `config:/app/config` 这种写法，并在文件末尾补回 `volumes:` 下的 `config` / `memory` / `logs` / `plugins` / `backups` 五个空定义。
+想改用 Docker 命名卷：把 `docker-compose.yml` 里的 `./data:/app` 换成 `whalelife-data:/app`，并在文件末尾补 `volumes:` 下的 `whalelife-data:` 空定义。
 
 ## 升级
 
@@ -93,30 +104,32 @@ docker compose pull
 docker compose up -d
 ```
 
-数据卷原样保留。**容器里不要在控制台点「检查更新」升级本体**：程序文件在镜像层中，本体自更新是给裸机安装用的；容器请用新镜像升级（`latest` 或锁定具体版本标签）。插件更新仍在插件商店里进行，不受影响。
+入口脚本发现程序指纹变了，就把新镜像的程序文件同步进数据卷，`config`、`memory`、`plugins`、`backups`、`.artifacts` 原样保留，插件与记忆都不用重装重配。
+
+从旧布局（五个 `./data/xxx` 子目录分别挂载）升上来：把 `docker-compose.yml` 的 `volumes` 换成一行 `./data:/app`，原来的 `./data/config`、`./data/memory` 等目录结构与新布局完全一致，直接 `docker compose up -d` 即可，数据不用搬迁。
+
+**容器里不要在控制台点「检查更新」升级本体**：容器请用新镜像升级（`latest` 或锁定具体版本标签）。插件更新仍在插件商店里进行，不受影响。
 
 ## 网络与反向代理
 
-- 应用只提供明文 HTTP。放到公网请用 Nginx / Caddy 等反向代理并配置 HTTPS。
-- 反代必须保留原始 `Host` 头：控制台按 `Origin` 与 `Host` 判断同源，改写 Host 会让所有请求返回 403。
+- 应用只提供明文 HTTP。
+- **目前不要用 HTTPS 反向代理对外暴露控制台。** 控制台按 `Origin` 与 `Host` 判断同源，且只接受 `http` 源：浏览器在 HTTPS 页面里发出的请求带 `Origin: https://…`，即使反代保留了原始 `Host`，主干仍会拒绝并返回 403。已验证能登录、能连聊天的方式只有下面两种：
+  - 局域网直连 `http://<宿主机 IP>:9270`（初始化脚本已打开 `web.lan_enabled`）；
+  - SSH 隧道：`ssh -L 9270:127.0.0.1:9270 <用户>@<宿主机>`，浏览器打开 `http://127.0.0.1:9270`。
 - 默认端口 9270；局域网访问需要在宿主机防火墙放行。
-- 直接用 `http://<局域网 IP>:9270` 访问是受支持的：控制台不依赖只有 HTTPS 才提供的浏览器 API，不需要为了它单独上证书。
 - 镜像不内置健康检查，`docker compose ps` 只显示 `Up`（进程在跑）。启动是否正常看 `docker compose logs`，或直接打开控制台确认。
 
 ## 从源码构建
 
 ```bash
 docker build -t whalelife:local .
-docker run -d --name whalelife -p 9270:9270 \
-  -v whalelife-config:/app/config -v whalelife-memory:/app/memory \
-  -v whalelife-logs:/app/logs -v whalelife-plugins:/app/plugins \
-  -v whalelife-backups:/app/backups whalelife:local
+docker run -d --name whalelife -p 9270:9270 \\
+  -v "$PWD/data:/app" whalelife:local
 ```
 
+`.dockerignore` 已排除 Compose 生成的 `data/`，本地配置、记忆和日志不会进构建上下文。想用 Docker 命名卷就把 `-v "$PWD/data:/app"` 换成 `-v whalelife-data:/app`。
+
 镜像基于 `node:24-alpine`，只安装生产依赖并删除 npm：Node 24 可以直接运行 `core/index.ts`，没有任何编译步骤。
-
-上面的 `docker run` 用的是 Docker 命名卷；想和 `./data` 保持一致，把 `-v whalelife-config:/app/config` 换成 `-v "$PWD/data/config:/app/config"`，其余四个同理（宿主目录的属主由入口脚本自动对齐，不用手动 `chown`）。
-
 ## 常见问题
 
 | 现象 | 处理 |

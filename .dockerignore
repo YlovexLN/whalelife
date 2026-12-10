@@ -9,6 +9,7 @@ examples
 tools
 pr-assets
 docs
+data
 config
 memory
 logs
@@ -26,3 +27,4 @@ backups
 .tmp
 .DS_Store
 Thumbs.db
+.program-stamp
