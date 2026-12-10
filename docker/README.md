@@ -12,8 +12,9 @@
 | `latest` | 最近的 `v*` 标签 | 跟随最新正式版 |
 | `edge` | `main` 分支最新提交 | 跟随主干，可能不稳定 |
 | `sha-xxxxxxx` | 每次构建 | 精确定位到某次提交 |
+| `0.1.16-beta.1` | `v*` 预发布 tag（版本号带 `-`） | 只产出这一个精确版本号，不动 `latest`、不动 `0.1` |
 
-> 上线初期只有 `edge` 和 `sha-xxxxxxx`：推 `main` 不会产生 `0.1.15` / `0.1` / `latest`，这三个要等下一次推 `v*` 标签才出现。在那之前 `docker-compose.yml` 默认的 `:latest` 还拉不到，请先把镜像标签写成 `:edge`，或用 `docker pull ghcr.io/ylovexln/whalelife:edge` 单独拉取。
+> 上线初期只有 `edge` 和 `sha-xxxxxxx`：推 `main` 不产生任何版本号标签，`0.1.15` / `0.1` / `latest` 只在**正式** `v*` tag（如 `v0.1.16`）上出现；预发布 tag（如 `v0.1.16-beta.1`）只产出它自己的精确版本号。在那之前 `docker-compose.yml` 默认的 `:latest` 还拉不到，请先把镜像标签写成 `:edge`，或用 `docker pull ghcr.io/ylovexln/whalelife:edge` 单独拉取。
 
 GHCR 的包默认是私有的：要么在仓库的 **Packages** 里把该包设为 public，要么先登录再拉取：
 
