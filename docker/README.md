@@ -1,6 +1,6 @@
 # Docker 部署
 
-仓库自带镜像构建流水线（[.github/workflows/docker.yml](../.github/workflows/docker.yml)）：推送到 `main` 或打 `v*` 标签时，GitHub Actions 构建 `linux/amd64` 与 `linux/arm64` 镜像并推送到 GitHub Container Registry。宿主机**不需要安装 Node.js，也不需要执行 `npm ci`**。
+仓库自带镜像构建流水线（[.github/workflows/docker.yml](../.github/workflows/docker.yml)）：**只有打 `v*` 标签时**才会构建（推 `main`、开 PR 都不触发），GitHub Actions 构建 `linux/amd64` 与 `linux/arm64` 镜像并推送到 GitHub Container Registry。宿主机**不需要安装 Node.js，也不需要执行 `npm ci`**。
 
 ## 镜像与标签
 
@@ -10,11 +10,10 @@
 | --- | --- | --- |
 | `0.1.15`、`0.1` | `v*` 标签 | 固定版本，生产环境建议锁定到具体版本 |
 | `latest` | 最近的 `v*` 标签 | 跟随最新正式版 |
-| `edge` | `main` 分支最新提交 | 跟随主干，可能不稳定 |
-| `sha-xxxxxxx` | 每次构建 | 精确定位到某次提交 |
+| `sha-xxxxxxx` | 每次 tag 构建 | 精确定位到某次提交 |
 | `0.1.16-beta.2` | `v*` 预发布 tag（版本号带 `-`） | 只产出这一个精确版本号，不动 `latest`、不动 `0.1`（`0.1.16-beta.1` 也保留） |
 
-> 正式发布前只有 `edge`、`sha-xxxxxxx` 和预发布版本号：推 `main` 不产生任何正式版本标签，`0.1.15` / `0.1` / `latest` 只在**正式** `v*` tag（如 `v0.1.16`）上出现；预发布 tag 只产出它自己的精确版本号。所以 `docker-compose.yml` 默认用 `:edge`，想固定版本就写 `:0.1.16-beta.2` 这样的具体标签。
+> 推 `main` 不构建，所以也没有 `edge` 跟随主干（旧的 `edge` 标签停在 `sha-bae7755`，需要的话在仓库 **Packages** 里手动删掉）。`0.1.15` / `0.1` / `latest` 只在**正式** `v*` tag（如 `v0.1.16`）上出现；预发布 tag 只产出它自己的精确版本号。因此 `docker-compose.yml` 默认写死具体版本号 `0.1.16-beta.2`，升级时改这一行。
 
 GHCR 的包默认是私有的：要么在仓库的 **Packages** 里把该包设为 public，要么先登录再拉取：
 

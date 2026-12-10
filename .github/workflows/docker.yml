@@ -2,15 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 #
-# 预编译 WhaleLife 镜像并推送到 GHCR：main 分支产出 edge/sha-*，v* 标签产出 0.1.x/0.1/latest。
+# 预编译 WhaleLife 镜像并推送到 GHCR：只在推 v* 标签时构建（推 main 与 PR 都不触发）。
+# v* 标签产出精确版本号（及 sha-<commit>）；正式版额外产出 0.1.x / 0.1 / latest。
 name: Docker 镜像
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -43,7 +41,6 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: 登录 GHCR
-        if: ${{ github.event_name != 'pull_request' }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -59,7 +56,6 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=AGPL-3.0-only
           tags: |
-            type=raw,value=edge,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short,prefix=sha-
@@ -70,7 +66,7 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
