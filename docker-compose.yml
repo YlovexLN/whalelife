@@ -8,8 +8,9 @@
 # 容器以 root 起步，把 data 属主对齐到 uid 1000 后立即降权运行。
 services:
   whalelife:
-    # 只有推 v* 标签才构建镜像，没有 edge 跟随主干了；这里写你要跑的具体版本号，升级时同步改。
-    image: ghcr.io/ylovexln/whalelife:0.1.16-beta.2
+    # 只有推 v* 标签才会构建镜像，:latest 要等第一个正式 tag 发布后才存在。
+    # 在那之前可以取消下面 build: . 的注释本地构建，或把标签换成已发布的版本号。
+    image: ghcr.io/iinukami/whalelife:latest
     # build: .
     restart: unless-stopped
     ports:
