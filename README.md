@@ -54,6 +54,16 @@ WhaleLife 是本地运行的 AI 伙伴框架。你可以在 QQ 和网页里与�
 
 </details>
 
+### Docker 部署
+
+也可以直接用预编译镜像（GitHub Actions 构建，支持 amd64 / arm64），宿主机不用装 Node.js：
+
+```bash
+docker compose up -d
+```
+
+首次启动会在数据卷里生成 `config/config.json`，并在 `docker compose logs` 里打印一次访问密码；浏览器打开 `http://localhost:9270` 登录后开始配置模型与人格。镜像标签、环境变量、数据卷、备份与升级方式见 [Docker 部署说明](docker/README.md)。
+
 ## 插件
 
 在「概览」或「插件管理」打开**插件商店**，浏览官方与社区插件，查看依赖后安装。各插件独立维护；平台账号、外部服务和运行条件以各自说明为准。

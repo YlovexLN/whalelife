@@ -1,0 +1,40 @@
+# Copyright (c) 2026 iinukami and contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+#
+# 使用 GitHub 预编译镜像：docker compose up -d
+# 想从当前源码构建：取消下面 build: . 的注释，然后 docker compose up -d --build
+services:
+  whalelife:
+    image: ghcr.io/ylovexln/whalelife:latest
+    # build: .
+    restart: unless-stopped
+    ports:
+      - "9270:9270"
+    environment:
+      WHALELIFE_WEB_HOST: "0.0.0.0"
+      WHALELIFE_WEB_PORT: "9270"
+      # 首次启动会随机生成访问密码并只打印一次；想自己指定就取消下面这行的注释。
+      # WHALELIFE_WEB_PASSWORD: "换成你自己的密码"
+    volumes:
+      - config:/app/config
+      - memory:/app/memory
+      - logs:/app/logs
+      - plugins:/app/plugins
+      - backups:/app/backups
+      # 想改成宿主机目录，把上面五行换成下面五行，并先执行 chown -R 1000:1000 ./data：
+      # - ./data/config:/app/config
+      # - ./data/memory:/app/memory
+      # - ./data/logs:/app/logs
+      # - ./data/plugins:/app/plugins
+      # - ./data/backups:/app/backups
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  config:
+  memory:
+  logs:
+  plugins:
+  backups:

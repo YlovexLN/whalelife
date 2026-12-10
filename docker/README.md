@@ -1,0 +1,122 @@
+# Docker 部署
+
+仓库自带镜像构建流水线（[.github/workflows/docker.yml](../.github/workflows/docker.yml)）：推送到 `main` 或打 `v*` 标签时，GitHub Actions 构建 `linux/amd64` 与 `linux/arm64` 镜像并推送到 GitHub Container Registry。宿主机**不需要安装 Node.js，也不需要执行 `npm ci`**。
+
+## 镜像与标签
+
+镜像地址与本仓库同名（GHCR 要求全小写）：`ghcr.io/ylovexln/whalelife`。
+
+| 标签 | 构建来源 | 用法 |
+| --- | --- | --- |
+| `0.1.15`、`0.1` | `v*` 标签 | 固定版本，生产环境建议锁定到具体版本 |
+| `latest` | 最近的 `v*` 标签 | 跟随最新正式版 |
+| `edge` | `main` 分支最新提交 | 跟随主干，可能不稳定 |
+| `sha-xxxxxxx` | 每次构建 | 精确定位到某次提交 |
+
+> 上线初期只有 `edge` 和 `sha-xxxxxxx`：推 `main` 不会产生 `0.1.15` / `0.1` / `latest`，这三个要等下一次推 `v*` 标签才出现。在那之前 `docker-compose.yml` 默认的 `:latest` 还拉不到，请先把镜像标签写成 `:edge`，或用 `docker pull ghcr.io/ylovexln/whalelife:edge` 单独拉取。
+
+GHCR 的包默认是私有的：要么在仓库的 **Packages** 里把该包设为 public，要么先登录再拉取：
+
+```bash
+echo <PAT> | docker login ghcr.io -u <你的 GitHub 用户名> --password-stdin
+```
+
+PAT 只需 `read:packages` 权限；拉取公开包不需要登录。
+
+## 快速开始
+
+```bash
+docker compose up -d     # 使用仓库根目录的 docker-compose.yml
+docker compose logs -f   # 首次启动会打印一次控制台访问密码
+```
+
+1. 浏览器打开 `http://<宿主机地址>:9270`。
+2. 用日志里那一行「控制台访问密码（首次生成，只显示这一次）」登录；错过了可以看数据卷里的 `config/config.json` 的 `web.password`，或用 `docker compose logs whalelife | grep 访问密码`。
+3. 在「模型服务」添加模型、在「使用配置」选择模型与人格，然后打开「对话」。
+
+容器首次启动会按 `config.example.json` 生成 `config/config.json`，并自动设置 `web.host=0.0.0.0`、`web.lan_enabled=true`、`web.open_browser_on_start=false`。**已经存在的 `config.json` 不会被重写**，脚本只按环境变量补 `web.host` / `web.port` / `web.password` 三项。
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `WHALELIFE_WEB_HOST` | `0.0.0.0` | 容器内监听地址；设成 `127.0.0.1` 时端口映射无法访问 |
+| `WHALELIFE_WEB_PORT` | `9270` | 容器内监听端口；改这里要同步改 `ports` 映射 |
+| `WHALELIFE_WEB_PASSWORD` | 首次随机生成 | 控制台访问密码；设置了就以环境变量为准（每次启动写回配置） |
+
+主干要求「监听非回环地址必须同时开启局域网模式并设置访问密码」，否则拒绝启动；初始化脚本会自动补齐这两项，所以默认配置可以直接跑起来。
+
+容器内的系统时区默认为 UTC，只影响日志文件名等容器自身行为；聊天的时区在控制台里配置。想改容器时区可以加环境变量 `TZ: Asia/Shanghai`。
+
+### 模型服务跑在宿主机上
+
+如果模型是宿主机上的 Ollama、LM Studio 等本地服务，容器里的 `127.0.0.1` 指向容器自己。在「模型服务」里填：
+
+- Docker Desktop（Windows/macOS）：`http://host.docker.internal:11434/v1`
+- Linux 且用了本仓库的 Compose：先在服务里加 `extra_hosts: ["host.docker.internal:host-gateway"]`，再用上面的地址；也可以直接填宿主机的局域网 IP，例如 `http://192.168.1.10:11434/v1`
+
+记得让本地模型服务监听 `0.0.0.0`，否则容器连不进去。
+
+## 数据卷
+
+| 卷 | 容器内路径 | 内容 |
+| --- | --- | --- |
+| `config` | `/app/config` | 模型连接、模型条目、人格索引、控制台设置（含访问密码） |
+| `memory` | `/app/memory` | 人格文件、共享/独立事实、会话与原始经历 |
+| `logs` | `/app/logs` | 运行日志与执行档案 |
+| `plugins` | `/app/plugins` | 已安装插件及其 `data/` |
+| `backups` | `/app/backups` | 记忆备份与恢复快照 |
+
+`/` 下的 `.artifacts`（插件下载缓存）和 `.whalelife-updates`（本体自更新记录）没有挂出来，重建容器即丢弃，不影响业务数据。
+
+备份任意一个卷（卷名以 `docker volume ls` 为准，Compose 默认加项目名前缀）：
+
+```bash
+docker run --rm -v whalelife_config:/data -v "$PWD":/backup alpine \
+  tar czf /backup/whalelife-config.tgz -C /data .
+```
+
+想改成宿主机目录，把 `docker-compose.yml` 里的命名卷换成 `./data/...`，并先把目录属主对齐到容器用户（uid/gid 1000）：
+
+```bash
+mkdir -p data/config data/memory data/logs data/plugins data/backups
+sudo chown -R 1000:1000 data
+```
+
+## 升级
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+数据卷原样保留。**容器里不要在控制台点「检查更新」升级本体**：程序文件在镜像层中，本体自更新是给裸机安装用的；容器请用新镜像升级（`latest` 或锁定具体版本标签）。插件更新仍在插件商店里进行，不受影响。
+
+## 网络与反向代理
+
+- 应用只提供明文 HTTP。放到公网请用 Nginx / Caddy 等反向代理并配置 HTTPS。
+- 反代必须保留原始 `Host` 头：控制台按 `Origin` 与 `Host` 判断同源，改写 Host 会让所有请求返回 403。
+- 默认端口 9270；局域网访问需要在宿主机防火墙放行。
+- 镜像不内置健康检查，`docker compose ps` 只显示 `Up`（进程在跑）。启动是否正常看 `docker compose logs`，或直接打开控制台确认。
+
+## 从源码构建
+
+```bash
+docker build -t whalelife:local .
+docker run -d --name whalelife -p 9270:9270 \
+  -v whalelife-config:/app/config -v whalelife-memory:/app/memory \
+  -v whalelife-logs:/app/logs -v whalelife-plugins:/app/plugins \
+  -v whalelife-backups:/app/backups whalelife:local
+```
+
+镜像基于 `node:24-alpine`，只安装生产依赖并删除 npm：Node 24 可以直接运行 `core/index.ts`，没有任何编译步骤。
+
+## 常见问题
+
+| 现象 | 处理 |
+| --- | --- |
+| 一直要求登录或提示密码错误 | 密码在 `config/config.json` 的 `web.password`；改完重启容器 |
+| 容器启动后马上退出 | `docker compose logs` 看最后几行；常见原因是 bind mount 属主不是 1000，或 `config.json` 不是合法 JSON |
+| 端口被占用 | 改 `ports` 左侧的宿主机端口，例如 `"19270:9270"`，容器内仍是 9270 |
+| 插件装不上 | 插件从 GitHub 下载，容器需要能访问外网 |
+| 想换访问密码 | 设置 `WHALELIFE_WEB_PASSWORD` 后重启容器，或在 `config/config.json` 改 `web.password` |
