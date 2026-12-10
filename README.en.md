@@ -49,6 +49,16 @@ The interface and most detailed documentation are currently in Chinese. The menu
 
 The default persona is **鲸鲸** (Jingjing). Use **人格配置** (persona settings) to edit it or create your own. Memory folders are created on first startup. Plugin requirements vary; check each plugin's documentation for supported systems and dependencies.
 
+### Run with Docker
+
+Prebuilt images are built by GitHub Actions for `amd64` and `arm64`, so the host does not need Node.js:
+
+```bash
+docker compose up -d
+```
+
+The first start creates `config/config.json` inside the data volume and prints the console password once in `docker compose logs`. Open `http://localhost:9270`, sign in, then add a model and choose a persona. Image tags, environment variables, volumes, backups and upgrades are documented in [docker/README.md](docker/README.md) (Chinese).
+
 ### Let DSH help you install
 
 1. Download **DeepSeek Harness (DSH)** for desktop from the [DeepSeek website](https://www.deepseek.com/download/).
