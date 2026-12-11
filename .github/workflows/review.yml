@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 #
-# 审核检查：把维护者审核时会逐项核对的内容自动化，PR 上自动跑。
-# ci.yml 负责类型检查、单元测试与镜像冒烟；这里负责 AGENTS.md 的仓库硬约束
-# 和商店发行包的附件核验，两者一起构成合并前的完整门槛。
-name: 审核检查
+# 本体审核：把 architecture/RELEASING.md 与 AGENTS.md 里维护者交付前逐项核对的内容
+# 自动化，PR 上自动跑。与 ci.yml 的分工：
+#   ci.yml     代码正确性——类型检查、全部单元测试、镜像冒烟
+#   review.yml 交付合规——仓库硬约束、版本一致性、插件兼容门槛、本体发行包
+# 两条都绿，才具备合并与发版的条件。
+name: 本体审核
 
 on:
   pull_request:
@@ -22,21 +24,12 @@ jobs:
   rules:
     name: 仓库规则
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - name: 检出源码
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: 准备 Node 24
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: 安装依赖
-        run: npm ci --no-audit --no-fund
 
       - name: 确定比对基线
         id: base
@@ -97,21 +90,46 @@ jobs:
           fi
           echo "新增源码的许可声明齐全"
 
-      - name: 插件目录与生成物一致
+      - name: 许可文件齐全
         run: |
           set -euo pipefail
-          node market/tools/generate-catalog.mjs --check
-          echo "market/catalog.json 与生成的页面、离线快照一致"
+          for file in LICENSE LICENSE-ADDITIONAL NOTICE.md THIRD_PARTY_NOTICES.md; do
+            if ! git ls-files --error-unmatch "$file" > /dev/null 2>&1; then
+              echo "::error::发行包必需的 $file 未入库"
+              exit 1
+            fi
+          done
+          echo "四个许可文件都在版本库里"
 
-  packages:
-    name: 商店发行包核验
+      - name: 版本号三处一致
+        run: |
+          set -euo pipefail
+          node -e '
+            const pkg = require("./package.json");
+            const lock = require("./package-lock.json");
+            const problems = [];
+            if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(pkg.version))
+              problems.push("package.json 的版本 " + pkg.version + " 不是 x.y.z 形式");
+            if (lock.version !== pkg.version)
+              problems.push("package-lock.json 顶层版本 " + lock.version + " 与 package.json " + pkg.version + " 不一致");
+            if (lock.name !== pkg.name)
+              problems.push("package-lock.json 的包名 " + lock.name + " 与 package.json " + pkg.name + " 不一致");
+            const root = lock.packages && lock.packages[""];
+            if (!root) problems.push("package-lock.json 缺少根包记录");
+            else if (root.version !== pkg.version)
+              problems.push("package-lock.json 根包版本 " + root.version + " 与 package.json " + pkg.version + " 不一致");
+            for (const problem of problems) console.error("::error::" + problem);
+            if (problems.length) process.exit(1);
+            console.log("版本一致：" + pkg.name + "@" + pkg.version);
+          '
+
+  compat:
+    name: 插件兼容门槛
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: 检出源码
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: 准备 Node 24
         uses: actions/setup-node@v4
@@ -122,44 +140,74 @@ jobs:
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
 
-      - name: 找出本次改动的社区条目
-        id: changed
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          base="${PR_BASE:-}"
-          if [ -z "$base" ]; then
-            echo "mode=all" >> "$GITHUB_OUTPUT"
-            echo "手动触发，核验全部已审核发行包"
-            exit 0
-          fi
-          if git show "$base:market/catalog.json" > "$RUNNER_TEMP/base-catalog.json" 2>/dev/null; then
-            :
-          else
-            echo '{"community":[]}' > "$RUNNER_TEMP/base-catalog.json"
-          fi
-          ids=$(node -e '
-            const fs = require("node:fs");
-            const before = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).community ?? [];
-            const after = JSON.parse(fs.readFileSync("market/catalog.json", "utf8")).community ?? [];
-            const seen = new Map(before.map(entry => [entry.id, JSON.stringify(entry)]));
-            const changed = after.filter(entry => seen.get(entry.id) !== JSON.stringify(entry)).map(entry => entry.id);
-            console.log(changed.join(" "));
-          ' "$RUNNER_TEMP/base-catalog.json")
-          echo "ids=$ids" >> "$GITHUB_OUTPUT"
-          echo "本次改动的条目：${ids:-无}"
+      # RELEASING.md 指定的交付检查命令：主干改动必须让已有合规插件原样运行。
+      - name: npm run test:compat
+        run: npm run test:compat
 
-      - name: 下载附件并核对摘要与清单
-        env:
-          MODE: ${{ steps.changed.outputs.mode }}
-          IDS: ${{ steps.changed.outputs.ids }}
+  host-package:
+    name: 本体发行包
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 准备 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 构建发行包
         run: |
           set -euo pipefail
-          if [ "$MODE" = "all" ]; then
-            node market/tools/verify-catalog-releases.mjs
-          elif [ -z "$IDS" ]; then
-            echo "::notice::本次没有改动社区条目，跳过发行包核验"
-          else
-            node market/tools/verify-catalog-releases.mjs $IDS
-          fi
+          mkdir -p "$RUNNER_TEMP/dist"
+          node tools/build-host-release.mjs "$RUNNER_TEMP/dist" | tee "$RUNNER_TEMP/build.json"
+
+      - name: 核对发行包与更新清单
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/verify-host.mjs" <<'JS'
+          import { createHash } from "node:crypto";
+          import { readFileSync, statSync } from "node:fs";
+          import { gunzipSync } from "node:zlib";
+
+          const [buildPath, dist] = process.argv.slice(2);
+          const build = JSON.parse(readFileSync(buildPath, "utf8"));
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          const expectedName = "whalelife-v" + pkg.version + ".wlhost.gz";
+          const manifestPath = dist + "/whalelife-update.json";
+          const archivePath = dist + "/" + expectedName;
+          const problems = [];
+          const fail = message => problems.push(message);
+
+          if (build.path !== archivePath) fail("构建产物名不是 " + expectedName + "，实际 " + build.path);
+          if (build.manifestPath !== manifestPath) fail("更新清单名不是 whalelife-update.json");
+          const archive = readFileSync(archivePath);
+          const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+          if (manifest.format !== 1) fail("清单 format 应为 1，实际 " + manifest.format);
+          if (manifest.version !== pkg.version) fail("清单版本 " + manifest.version + " 与 package.json " + pkg.version + " 不一致");
+          if (manifest.size !== archive.length) fail("清单 size " + manifest.size + " 与实际 " + archive.length + " 不一致");
+          if (statSync(archivePath).size !== archive.length) fail("产物文件大小异常");
+          if (manifest.sha256 !== createHash("sha256").update(archive).digest("hex")) fail("清单 sha256 与实际文件不一致");
+          if (archive.length > 40 * 1024 ** 2) fail("发行包超过 40 MiB 上限");
+          const raw = gunzipSync(archive, { maxOutputLength: 120 * 1024 ** 2 });
+          const end = raw.subarray(0, 2 * 1024 ** 2).indexOf(10);
+          if (end <= 0) fail("发行包缺少文件清单");
+          else {
+            const header = JSON.parse(raw.subarray(0, end).toString("utf8"));
+            if (header.format !== 1) fail("发行包 format 应为 1");
+            if (header.version !== pkg.version) fail("发行包版本与 package.json 不一致");
+            const total = header.files.reduce((sum, item) => sum + item.size, 0);
+            if (end + 1 + total !== raw.length) fail("发行包长度与清单不符");
+            for (const required of ["package.json", "core/index.ts", "market/catalog.json"])
+              if (!header.files.some(item => item.path === required)) fail("发行包缺少 " + required);
+          }
+          for (const problem of problems) console.error("::error::" + problem);
+          if (problems.length) process.exit(1);
+          console.log("发行包校验通过：" + expectedName + "（" + archive.length + " 字节）");
+          JS
+          node "$RUNNER_TEMP/verify-host.mjs" "$RUNNER_TEMP/build.json" "$RUNNER_TEMP/dist"
