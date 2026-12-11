@@ -1,0 +1,165 @@
+# Copyright (c) 2026 iinukami and contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+#
+# 审核检查：把维护者审核时会逐项核对的内容自动化，PR 上自动跑。
+# ci.yml 负责类型检查、单元测试与镜像冒烟；这里负责 AGENTS.md 的仓库硬约束
+# 和商店发行包的附件核验，两者一起构成合并前的完整门槛。
+name: 审核检查
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: review-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rules:
+    name: 仓库规则
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 准备 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 确定比对基线
+        id: base
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base="${PR_BASE:-}"
+          if [ -z "$base" ]; then base=$(git rev-parse HEAD^); fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+      - name: 冻结的兼容样本不得改动
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only "$BASE" HEAD -- tests/fixtures/plugin-contract/)
+          if [ -n "$changed" ]; then
+            echo "::error::冻结的插件兼容样本被修改："
+            echo "$changed"
+            echo "按 AGENTS.md，旧样本只可新增，不能改代码、manifest、摘要值或弱化断言。"
+            exit 1
+          fi
+          echo "冻结样本未被改动"
+
+      - name: 不得提交配置、记忆与密钥
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only --diff-filter=ACMR "$BASE" HEAD)
+          bad=$(printf '%s\n' "$changed" |
+            grep -E '^(config|memory|logs|backups|data|docs|\.artifacts|\.whalelife-updates)/|^\.env|(^|/)\.env\.|\.(pem|key|p12|pfx)$' || true)
+          plugin=$(printf '%s\n' "$changed" | grep -E '^plugins/' | grep -vx 'plugins/AGENTS.md' || true)
+          if [ -n "$bad$plugin" ]; then
+            echo "::error::提交里包含不应入库的配置、记忆、日志或密钥："
+            printf '%s\n' "$bad" "$plugin" | sed '/^$/d'
+            exit 1
+          fi
+          echo "没有配置、记忆、日志或密钥文件"
+
+      - name: 新增源码要带 SPDX 声明
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+        run: |
+          set -euo pipefail
+          fail=0
+          for file in $(git diff --name-only --diff-filter=A "$BASE" HEAD -- '*.ts' '*.mjs' '*.js' '*.sh'); do
+            case "$file" in tests/fixtures/*) continue ;; esac
+            if ! head -5 "$file" | grep -q 'SPDX-License-Identifier'; then
+              echo "::error file=$file::新增源码缺少 SPDX 许可声明"
+              fail=1
+            fi
+          done
+          if [ "$fail" = "1" ]; then
+            echo "新增源文件按 AGENTS.md 需带版权与 SPDX 声明，参考现有文件的文件头。"
+            exit 1
+          fi
+          echo "新增源码的许可声明齐全"
+
+      - name: 插件目录与生成物一致
+        run: |
+          set -euo pipefail
+          node market/tools/generate-catalog.mjs --check
+          echo "market/catalog.json 与生成的页面、离线快照一致"
+
+  packages:
+    name: 商店发行包核验
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 准备 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 找出本次改动的社区条目
+        id: changed
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base="${PR_BASE:-}"
+          if [ -z "$base" ]; then
+            echo "mode=all" >> "$GITHUB_OUTPUT"
+            echo "手动触发，核验全部已审核发行包"
+            exit 0
+          fi
+          if git show "$base:market/catalog.json" > "$RUNNER_TEMP/base-catalog.json" 2>/dev/null; then
+            :
+          else
+            echo '{"community":[]}' > "$RUNNER_TEMP/base-catalog.json"
+          fi
+          ids=$(node -e '
+            const fs = require("node:fs");
+            const before = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).community ?? [];
+            const after = JSON.parse(fs.readFileSync("market/catalog.json", "utf8")).community ?? [];
+            const seen = new Map(before.map(entry => [entry.id, JSON.stringify(entry)]));
+            const changed = after.filter(entry => seen.get(entry.id) !== JSON.stringify(entry)).map(entry => entry.id);
+            console.log(changed.join(" "));
+          ' "$RUNNER_TEMP/base-catalog.json")
+          echo "ids=$ids" >> "$GITHUB_OUTPUT"
+          echo "本次改动的条目：${ids:-无}"
+
+      - name: 下载附件并核对摘要与清单
+        env:
+          MODE: ${{ steps.changed.outputs.mode }}
+          IDS: ${{ steps.changed.outputs.ids }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "all" ]; then
+            node market/tools/verify-catalog-releases.mjs
+          elif [ -z "$IDS" ]; then
+            echo "::notice::本次没有改动社区条目，跳过发行包核验"
+          else
+            node market/tools/verify-catalog-releases.mjs $IDS
+          fi
