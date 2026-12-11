@@ -133,17 +133,31 @@
     },
     {
       "id": "schedule",
-      "version": "0.8.2",
+      "version": "0.8.5",
       "name": "日程",
       "author": "FelixTaXk",
       "description": "按作息、节假日、调休和旅行安排生成每日日程，可在控制台编辑和保存。安装包包含天气和衣柜。聊天时逐轮注入日程需要宿主提供 context 服务。",
       "repository": "https://github.com/FelixTaXk/whalelife-community-schedule",
-      "installation": "https://github.com/FelixTaXk/whalelife-community-schedule/blob/main/README.md#手动安装",
+      "installation": "https://github.com/FelixTaXk/whalelife-community-schedule/blob/326b16f4b7dfa9a6b877d33e64eed31bfae5fe9e/README.md",
       "feedback": "https://github.com/FelixTaXk/whalelife-community-schedule/issues",
       "dependencies": [],
       "collected": "2026-11-21",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.8.5",
+          "hostRange": "0.1.1",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "assetUrl": "https://github.com/FelixTaXk/whalelife-community-schedule/releases/download/v0.8.5/schedule-0.8.5.wlpkg.gz",
+          "sizeBytes": 1996401,
+          "sha256": "b8afe140f8a6e6b5590da175587c61c0e16b1d0538e892059c7ad7d8628055ed",
+          "bundledPluginIds": [
+            "schedule/weather",
+            "schedule/wardrobe"
+          ]
+        },
         {
           "version": "0.8.2",
           "hostRange": "0.1.1",
