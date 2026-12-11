@@ -1,0 +1,21 @@
+# Copyright (c) 2026 iinukami and contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+#
+# GitHub 自动生成 Release 说明时的分类规则，供 `gh release create --generate-notes` 使用。
+# 分类依据是 PR 标签；直接推到 main 的提交没有标签，会落到最后的「其他变更」。
+changelog:
+  exclude:
+    authors:
+      - github-actions[bot]
+  categories:
+    - title: 新功能
+      labels: [feature, enhancement]
+    - title: 修复
+      labels: [bug, fix]
+    - title: 文档
+      labels: [documentation]
+    - title: 构建与依赖
+      labels: [ci, dependencies]
+    - title: 其他变更
+      labels: ["*"]
