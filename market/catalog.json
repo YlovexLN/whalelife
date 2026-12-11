@@ -774,6 +774,31 @@
           "dependencies": {}
         }
       ]
+    },
+    {
+      "id": "heybox",
+      "name": "Heybox (小黑盒)",
+      "version": "1.0.5",
+      "author": "M0yuii",
+      "description": "在小黑盒搜索和阅读帖子，并可使用已登录的浏览器账号发表评论或回复。",
+      "repository": "https://github.com/M0yuii/heybox-agent-kit",
+      "installation": "https://github.com/M0yuii/heybox-agent-kit/blob/1a45020edb8ba28c32953c96a7967f073255fa89/README.md",
+      "feedback": "https://github.com/M0yuii/heybox-agent-kit/issues",
+      "dependencies": [],
+      "collected": "2026-12-11",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "1.0.5",
+          "hostRange": "0.1.13",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/M0yuii/heybox-agent-kit/releases/download/v1.0.5/heybox-1.0.5.wlpkg.gz",
+          "sizeBytes": 52280,
+          "sha256": "35015f04ac41f3ac6475943bf225703d06d23600e5621f7b41ba9d9ebd42e35c",
+          "dependencies": {}
+        }
+      ]
     }
   ]
 }
