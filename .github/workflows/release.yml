@@ -6,6 +6,9 @@
 # （分类规则见 .github/release.yml）在 Releases 页面创建该标签的 Release。
 # 也可以在 Actions 页面手动填标签补发。
 #
+# GitHub 的原生自动说明只列合并进来的 PR、贡献者和完整对比链接，直接推到 main 的提交
+# 不会出现。所以取回原生说明后再补一节「本次提交」，两类改动都能在 release 页看到。
+#
 # 注意 workflow_run 只在 release.yml 已存在于默认分支时才会触发，所以合并到 main 之后才生效。
 name: 发版
 
@@ -98,10 +101,41 @@ jobs:
             echo "::notice::Release $TAG 已存在，跳过"
             exit 0
           fi
+
+          # GitHub 原生说明只列合并进来的 PR，直接推到 main 的提交不会出现。
+          # 先取回原生说明，再补一节「本次提交」，两类改动都在 release 页可见。
+          notes="$RUNNER_TEMP/release-notes.md"
+          native="$RUNNER_TEMP/native-notes.md"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$TAG" --jq .body > "$native"
+
+          # 原生说明末尾的 Full Changelog 挪到整篇最后，避免夹在中间。
+          changelog=$(grep -m1 '^\*\*Full Changelog\*\*' "$native" || true)
+          grep -v '^\*\*Full Changelog\*\*' "$native" > "$notes" || true
+
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)
+          {
+            echo
+            echo "## 本次提交"
+            echo
+            if [ -n "$previous" ]; then
+              git log --no-merges --format='- %s（`%h`）' "$previous..$TAG"
+            else
+              echo "_首个版本，列出最近 50 个提交_"
+              echo
+              git log --no-merges --max-count=50 --format='- %s（`%h`）' "$TAG"
+            fi
+            if [ -n "$changelog" ]; then
+              echo
+              echo "$changelog"
+            fi
+          } >> "$notes"
+          cat "$notes"
+
           if [ "${DRAFT:-false}" = "true" ]; then
-            gh release create "$TAG" --title "$TAG" --generate-notes --draft --verify-tag
+            gh release create "$TAG" --title "$TAG" --notes-file "$notes" --draft --verify-tag
             echo "::notice::已创建草稿 Release $TAG"
           else
-            gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+            gh release create "$TAG" --title "$TAG" --notes-file "$notes" --verify-tag
             echo "::notice::已发布 Release $TAG"
           fi
