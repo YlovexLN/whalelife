@@ -393,8 +393,10 @@ async function isolatedManager(root: string, plugins: unknown[], installedBuilds
   const core = join(root, "core"), market = join(root, "market");
   await mkdir(core);
   await mkdir(join(market, "inventories"), { recursive: true });
+  // 复制清单是 official-plugins.ts 的运行时依赖闭包；import type 已在运行时擦除，不需要复制。
   for (const file of ["official-plugins.ts", "official-package-files.ts", "plugin-removal-files.ts", "plugin-removal-recovery.ts", "instance-directory.ts", "official-package-download.ts",
-    "community-install-receipts.ts", "plugin-replacement-recovery.ts", "package-update-journal.ts", "package-host-range.ts", "plugin-state.ts", "channel-history.ts", "memory.ts", "storage-errors.ts"]) {
+    "community-install-receipts.ts", "plugin-replacement-recovery.ts", "package-update-journal.ts", "package-host-range.ts", "plugin-state.ts", "channel-history.ts", "memory.ts", "storage-errors.ts",
+    "session-background.ts", "provenance.ts", "sender-profile.ts", "time.ts"]) {
     await copyFile(new URL("../core/" + file, import.meta.url), join(core, file));
   }
   await writeFile(join(market, "official-releases.json"), JSON.stringify({ plugins, installedBuilds }));
