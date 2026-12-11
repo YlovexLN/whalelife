@@ -259,17 +259,34 @@
     },
     {
       "id": "studio",
-      "version": "0.2.26",
+      "version": "0.2.27",
       "name": "画室",
       "author": "FelixTaXk",
       "description": "用本地 ComfyUI、SD-WebUI 或兼容接口生成图片，附带视频、提示词小抄、姿势和表情包工坊。看图、绘制蒙版和制作字幕表情需 Python 和 Pillow。",
       "repository": "https://github.com/FelixTaXk/whalelife-community-studio",
-      "installation": "https://github.com/FelixTaXk/whalelife-community-studio/blob/main/README.md#手动安装",
+      "installation": "https://github.com/FelixTaXk/whalelife-community-studio/blob/e95e6269b02c473284b0880853c1976611f21672/README.md",
       "feedback": "https://github.com/FelixTaXk/whalelife-community-studio/issues",
       "dependencies": [],
       "collected": "2026-11-21",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.2.27",
+          "hostRange": "0.1.1",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/FelixTaXk/whalelife-community-studio/releases/download/v0.2.27/studio-0.2.27-win32-x64.wlpkg.gz",
+          "sizeBytes": 286913,
+          "sha256": "1cde57124c7ee2c702d98c478e02fdedad7bbdb6ec6c4136c75c3eb75587ae09",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "studio/image",
+            "studio/meme",
+            "studio/pose",
+            "studio/promptkit",
+            "studio/video"
+          ]
+        },
         {
           "version": "0.2.26",
           "hostRange": "0.1.1",
