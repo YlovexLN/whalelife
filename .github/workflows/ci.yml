@@ -188,7 +188,13 @@ jobs:
             exit 1
           fi
           docker exec whalelife-ci-root test -f /app/core/index.ts
-          docker logs whalelife-ci-root 2>&1 | grep -q "WHALELIFE_RUN_AS=root"
+          # 用 grep -c 读完整个管道：grep -q 命中即退出，会让 docker logs 收到 SIGPIPE，
+          # 配合 pipefail 直接把作业判失败。
+          found=$(docker logs whalelife-ci-root 2>&1 | grep -c "WHALELIFE_RUN_AS=root" || true)
+          if [ "$found" -lt 1 ]; then
+            echo "::error::root 模式没有打印跳过降权的提示"
+            exit 1
+          fi
           echo "root 模式跳过降权，程序文件仍然同步"
 
       - name: 失败时导出容器日志
