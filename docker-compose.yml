@@ -8,9 +8,10 @@
 # 容器以 root 起步，把属主对齐到 uid 1000 后立即降权运行。
 services:
   whalelife:
-    # 只有推 v* 标签才会构建镜像，:latest 要等第一个正式 tag 发布后才存在。
-    # 在那之前可以取消下面 build: . 的注释本地构建，或把标签换成已发布的版本号。
-    image: ghcr.io/iinukami/whalelife:latest
+    # 镜像由 .github/workflows/docker.yml 在推 v* 标签时构建并推到本仓库的 GHCR。
+    # 预发布标签（如 v0.1.16-beta.3）只产出它自己的精确版本号，不会覆盖 latest；
+    # 部署时把下面的标签换成实际发布的具体版本（如 0.1.16-beta.3）即可。
+    image: ghcr.io/ylovexln/whalelife:latest
     # build: .
     restart: unless-stopped
     ports:
