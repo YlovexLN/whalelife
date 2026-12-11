@@ -45,6 +45,12 @@ if [ "$(id -u)" = "0" ]; then
   if [ "${WHALELIFE_RUN_AS:-node}" != "root" ]; then
     # bind mount 的目录由宿主机创建，属主常常是 root；镜像里的程序文件归 node。
     # 统一修正属主后在 uid 1000 下重新执行自己，宿主机就不必再手动 chown。
+    # $ROOT 本身也要归 node：全新宿主上 Docker 会把绑定目录建成 root:root 0755，
+    # 而记忆恢复要先把备份复制到 $ROOT/.whalelife-memory-restore-*，再与 memory 同级原子换入。
+    if [ -n "$(find "$ROOT" -maxdepth 0 ! -user node -print -quit 2>/dev/null)" ]; then
+      chown node:node "$ROOT" 2>/dev/null \
+        || echo "[whalelife] 警告：无法修正 $ROOT 的属主，记忆恢复可能失败" >&2
+    fi
     # 程序文件也一起核对：从 root 模式切回默认模式时属主会留在 root。
     for item in $DATA_DIRS $PROGRAM_ENTRIES .program-stamp; do
       if [ -n "$(find "$item" ! -user node -print -quit 2>/dev/null)" ]; then
