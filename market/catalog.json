@@ -721,6 +721,26 @@
           "sizeBytes": 68900,
           "sha256": "d44e77833ac2eda40526be44b19eadca67ed14ddb8e5e2e3bdf07b165499d829",
           "dependencies": {}
+        },
+        {
+          "version": "0.0.5",
+          "hostRange": "0.1.15",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-qqbot/releases/download/v0.0.5/qqbot-0.0.5.wlpkg.gz",
+          "sizeBytes": 68900,
+          "sha256": "d44e77833ac2eda40526be44b19eadca67ed14ddb8e5e2e3bdf07b165499d829",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.5",
+          "hostRange": "0.1.15",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-qqbot/releases/download/v0.0.5/qqbot-0.0.5.wlpkg.gz",
+          "sizeBytes": 68900,
+          "sha256": "d44e77833ac2eda40526be44b19eadca67ed14ddb8e5e2e3bdf07b165499d829",
+          "dependencies": {}
         }
       ]
     }
