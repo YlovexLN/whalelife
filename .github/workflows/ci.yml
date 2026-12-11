@@ -79,6 +79,35 @@ jobs:
       - name: node --test
         run: npm test
 
+  windows:
+    name: Windows 平台回归
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 准备 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: tsc --noEmit
+        run: npm run check
+
+      # 只跑路径、文件系统与启动器相关的用例：这几处最容易出现平台差异。
+      - name: 平台相关测试
+        run: >-
+          node --test --test-concurrency=2
+          tests/atomic-write.test.ts
+          tests/logger.test.ts
+          tests/host-supervisor.test.ts
+          tests/host-launcher-migration.test.ts
+
   image:
     name: 镜像冒烟
     runs-on: ubuntu-latest
