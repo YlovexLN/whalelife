@@ -79,7 +79,8 @@ jobs:
           fail=0
           for file in $(git diff --name-only --diff-filter=A "$BASE" HEAD -- '*.ts' '*.mjs' '*.js' '*.sh'); do
             case "$file" in tests/fixtures/*) continue ;; esac
-            if ! head -5 "$file" | grep -q 'SPDX-License-Identifier'; then
+            found=$(head -5 "$file" | grep -c 'SPDX-License-Identifier' || true)
+            if [ "$found" -lt 1 ]; then
               echo "::error file=$file::新增源码缺少 SPDX 许可声明"
               fail=1
             fi
