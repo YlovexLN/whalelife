@@ -1,0 +1,104 @@
+# Copyright (c) 2026 iinukami and contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+#
+# 发版：推 v* 标签时用 tools/release-notes.mjs 从 Git 历史生成更新日志，创建 Release。
+# 默认建草稿，人工核对说明后再在 Releases 页面发布，与 architecture/RELEASING.md 的
+# 「草稿 → 核对 → 公开」流程一致；也可以在手动触发时关掉草稿直接发布。
+#
+# 这里只写更新日志，不上传本体发行包：wlhost.gz 与 whalelife-update.json 由
+# tools/build-host-release.mjs --release 生成，它要求版本高于主仓已用版本且提交已合入
+# 公开 main，验收通过后再由发布会话手工上传。
+name: 发版
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已存在的标签，例如 v0.1.18
+        required: true
+      draft:
+        description: 先创建草稿 Release，人工核对后再发布
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 生成更新日志并创建 Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: 确定标签
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then tag="$INPUT_TAG"; else tag="$REF_NAME"; fi
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "::error::标签必须以 v 加版本号开头，当前是 $tag"; exit 1 ;;
+          esac
+          if ! git rev-parse --verify --quiet "refs/tags/$tag" > /dev/null; then
+            echo "::error::标签 $tag 不存在，请先创建标签再发版"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: 核对版本号
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::标签 $TAG 与 package.json 的版本 $version 不一致"
+            exit 1
+          fi
+          echo "标签与 package.json 版本一致：$TAG"
+
+      - name: 生成更新日志
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node tools/release-notes.mjs --to "$TAG" --repository "$GITHUB_REPOSITORY" > notes.md
+          cat notes.md
+
+      - name: 创建或更新 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          draft="${DRAFT:-true}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file notes.md
+            echo "已更新现有 Release $TAG 的说明"
+            exit 0
+          fi
+          if [ "$draft" = "false" ]; then
+            gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag
+            echo "已发布 Release $TAG"
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file notes.md --draft --verify-tag
+            echo "已创建草稿 Release $TAG，核对说明后在 Releases 页面发布"
+          fi
