@@ -2,12 +2,17 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 #
-# 发版：等「Docker 镜像」工作流把镜像构建完后自动运行，用 git-cliff 从提交生成更新日志
+# 发版：等「Docker 镜像」工作流把镜像构建完后自动运行，用 git-cliff 生成更新日志
 # （配置见 .github/cliff.toml），在 Releases 页面创建该标签的 Release。
 # 也可以在 Actions 页面手动填标签补发。
 #
-# 更新日志的每条提交都带作者；逐条查 GitHub 上关联的 PR 并回填 PR 号（#12 这种写法
-# 在 Release 页面会自动变成链接）；末尾汇总贡献者与完整对比。
+# 更新日志按 git-cliff 官方推荐的两段式生成：
+#   1. `git cliff --context` 导出提交上下文；
+#   2. 逐条查 GitHub 上关联的 PR，写进 commit.extra；
+#   3. `--from-context` 回灌渲染。
+# 每条提交带作者，关联到 PR 的会带下拉链接，末尾汇总贡献者与完整对比。
+# 之所以自己查 PR：git-cliff 自带的 remote 功能只把 PR 号挂到合并提交上，
+# 直接推上去但属于某个 PR 的提交拿不到。
 #
 # 注意 workflow_run 只在 release.yml 已存在于默认分支时才会触发，所以合并到 main 之后才生效。
 name: 发版
@@ -98,44 +103,70 @@ jobs:
         run: |
           set -euo pipefail
           previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)
-          # 首个版本没有上一个标签时，从根提交开始，避免把整段历史重复列出多遍。
+          # 首个版本没有上一个标签时，从根提交开始。
           if [ -z "$previous" ]; then
             previous=$(git rev-list --max-parents=0 "$TAG" | head -1)
           fi
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
           echo "args=$previous..$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: 生成更新日志
+      - name: 导出提交上下文
         if: steps.tag.outputs.skip != 'true'
         uses: orhun/git-cliff-action@v4
         with:
           config: .github/cliff.toml
-          args: ${{ steps.range.outputs.args }}
+          args: ${{ steps.range.outputs.args }} --tag ${{ steps.tag.outputs.tag }} --context
         env:
-          OUTPUT: ${{ runner.temp }}/notes.md
+          OUTPUT: ${{ runner.temp }}/context.json
 
       - name: 关联 PR
         if: steps.tag.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NOTES: ${{ runner.temp }}/notes.md
-          RANGE: ${{ steps.range.outputs.args }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          CONTEXT: ${{ runner.temp }}/context.json
         run: |
           set -euo pipefail
-          # git-cliff 只能认出合并提交对应的 PR，这里按提交逐条问 GitHub，
-          # 直接推上去但属于某个 PR 的提交同样能关联到。
-          linked=0
-          for sha in $(git log --no-merges --format=%H "$RANGE"); do
-            pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" \
-              --jq '.[0].number // empty' 2>/dev/null || true)
-            if [ -n "$pr" ]; then
-              sed -i "s|<!--sha:$sha-->| · #$pr|g" "$NOTES"
-              linked=$((linked + 1))
-            fi
-          done
-          # 没有关联 PR 的提交直接去掉标记。
-          sed -i 's|<!--sha:[0-9a-f]*-->||g' "$NOTES"
-          echo "已把 $linked 个提交关联到 PR"
+          cat > "$RUNNER_TEMP/link-pr.cjs" <<'JS'
+          const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
+          const file = process.argv[2];
+          const repository = process.env.GITHUB_REPOSITORY;
+          const server = process.env.GITHUB_SERVER_URL || "https://github.com";
+          const data = JSON.parse(fs.readFileSync(file, "utf8"));
+          const releases = Array.isArray(data) ? data : [data];
+          // 范围偶尔会跨过别的标签，只保留本次发布的那一段。
+          const target = releases.find(release => release.version === process.env.TAG) ?? releases.at(-1);
+          let linked = 0;
+          let total = 0;
+          for (const commit of target.commits ?? []) {
+            total += 1;
+            let number = "";
+            try {
+              number = execFileSync("gh",
+                [`api repos/${repository}/commits/${commit.id}/pulls --jq ".[0].number // empty"`],
+                { encoding: "utf8", shell: true, stdio: ["ignore", "pipe", "ignore"] }).trim();
+            } catch {
+              number = "";
+            }
+            if (!number) continue;
+            commit.extra = { ...(commit.extra ?? {}), pr_number: Number(number),
+              pr_url: `${server}/${repository}/pull/${number}` };
+            linked += 1;
+          }
+          fs.writeFileSync(file, JSON.stringify([target]));
+          console.log(`已关联 ${linked}/${total} 个提交到 PR`);
+          JS
+          node "$RUNNER_TEMP/link-pr.cjs" "$CONTEXT"
+
+      - name: 渲染更新日志
+        if: steps.tag.outputs.skip != 'true'
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: .github/cliff.toml
+          args: --from-context ${{ runner.temp }}/context.json
+        env:
+          OUTPUT: ${{ runner.temp }}/notes.md
 
       - name: 创建 Release
         if: steps.tag.outputs.skip != 'true'
