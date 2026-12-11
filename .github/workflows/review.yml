@@ -145,8 +145,18 @@ jobs:
         run: npm run test:compat
 
   host-package:
-    name: 本体发行包
-    runs-on: ubuntu-latest
+    name: 本体发行包（${{ matrix.name }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-latest
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+          - name: Windows x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - name: 检出源码
@@ -161,16 +171,19 @@ jobs:
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
 
+      # 用相对路径：Windows 上 $RUNNER_TEMP 是 D:\a\_temp 这种反斜杠写法，在 bash 里不可靠。
       - name: 构建发行包
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/dist"
-          node tools/build-host-release.mjs "$RUNNER_TEMP/dist" | tee "$RUNNER_TEMP/build.json"
+          mkdir -p .ci/dist
+          node tools/build-host-release.mjs .ci/dist | tee .ci/build.json
 
       - name: 核对发行包与更新清单
+        shell: bash
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/verify-host.mjs" <<'JS'
+          cat > .ci/verify-host.mjs <<'JS'
           import { createHash } from "node:crypto";
           import { readFileSync, statSync } from "node:fs";
           import { gunzipSync } from "node:zlib";
@@ -179,13 +192,16 @@ jobs:
           const build = JSON.parse(readFileSync(buildPath, "utf8"));
           const pkg = JSON.parse(readFileSync("package.json", "utf8"));
           const expectedName = "whalelife-v" + pkg.version + ".wlhost.gz";
-          const manifestPath = dist + "/whalelife-update.json";
+          const manifestName = "whalelife-update.json";
+          // 构建工具回报的是绝对路径，这里只比对文件名，避免不同平台的分隔符差异。
+          const baseName = value => String(value).split(/[\\/]/).pop();
+          const manifestPath = dist + "/" + manifestName;
           const archivePath = dist + "/" + expectedName;
           const problems = [];
           const fail = message => problems.push(message);
 
-          if (build.path !== archivePath) fail("构建产物名不是 " + expectedName + "，实际 " + build.path);
-          if (build.manifestPath !== manifestPath) fail("更新清单名不是 whalelife-update.json");
+          if (baseName(build.path) !== expectedName) fail("构建产物名不是 " + expectedName + "，实际 " + build.path);
+          if (baseName(build.manifestPath) !== manifestName) fail("更新清单名不是 " + manifestName);
           const archive = readFileSync(archivePath);
           const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
           if (manifest.format !== 1) fail("清单 format 应为 1，实际 " + manifest.format);
@@ -210,4 +226,9 @@ jobs:
           if (problems.length) process.exit(1);
           console.log("发行包校验通过：" + expectedName + "（" + archive.length + " 字节）");
           JS
-          node "$RUNNER_TEMP/verify-host.mjs" "$RUNNER_TEMP/build.json" "$RUNNER_TEMP/dist"
+          node .ci/verify-host.mjs .ci/build.json .ci/dist
+
+      - name: 清理构建产物
+        if: always()
+        shell: bash
+        run: rm -rf .ci
