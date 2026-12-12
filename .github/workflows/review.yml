@@ -46,11 +46,13 @@ jobs:
           BASE: ${{ steps.base.outputs.base }}
         run: |
           set -euo pipefail
-          changed=$(git diff --name-only "$BASE" HEAD -- tests/fixtures/plugin-contract/)
+          # 只保护已经冻结的样本目录；后续新契约在 tests/fixtures/plugin-contract/ 下
+          # 新增别的日期样本属于预期行为，不能连坐判失败。
+          changed=$(git diff --name-only "$BASE" HEAD -- tests/fixtures/plugin-contract/2026-10-29/)
           if [ -n "$changed" ]; then
             echo "::error::冻结的插件兼容样本被修改："
             echo "$changed"
-            echo "按 AGENTS.md，旧样本只可新增，不能改代码、manifest、摘要值或弱化断言。"
+            echo "按 AGENTS.md，2026-10-29/ 下的旧样本只可新增，不能改代码、manifest、摘要值或弱化断言。"
             exit 1
           fi
           echo "冻结样本未被改动"

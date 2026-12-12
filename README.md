@@ -58,6 +58,10 @@ WhaleLife 是本地运行的 AI 伙伴框架。你可以在 QQ 和网页里与�
 
 也可以用预编译镜像（GitHub Actions 构建，支持 amd64 / arm64），宿主机不用装 Node.js。
 
+> **镜像什么时候可用**：镜像由本仓库的「Docker 镜像」工作流在推 `v*` 标签时构建。
+> 还没跑过任何正式标签时，`:latest` 不存在，下面的命令会拉取失败。
+> 这种情况下改用**从源码构建**，见 [Docker 部署说明](docker/README.md) 的「从源码构建」一节。
+
 **Compose**：在仓库根目录执行，使用仓库自带的 `docker-compose.yml`。
 
 ```bash

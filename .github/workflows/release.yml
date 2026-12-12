@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 #
-# 发版：等「Docker 镜像」工作流把镜像构建完后自动运行，用 git-cliff 生成更新日志
-# （配置见 .github/cliff.toml），在 Releases 页面创建该标签的 Release。
-# 也可以在 Actions 页面手动填标签补发。
+# 更新日志：等「Docker 镜像」工作流把镜像构建完后自动运行，用 git-cliff 生成该标签的更新日志
+# （配置见 .github/cliff.toml），作为构建工件供维护者取用。也可以在 Actions 页面手动填标签补生成。
+#
+# 这里不创建、也不公开 GitHub Release。正式发版由人工按 architecture/RELEASING.md 执行：
+# 先建草稿、上传 whalelife-vX.Y.Z.wlhost.gz 与 whalelife-update.json、核对大小与 SHA-256，
+# 再公开并设为 Latest。自动公开会抢先占住 Latest，控制台随即拿不到更新清单。
 #
 # 更新日志按 git-cliff 官方推荐的两段式生成：
 #   1. `git cliff --context` 导出提交上下文；
@@ -15,7 +18,7 @@
 # 直接推上去但属于某个 PR 的提交拿不到。
 #
 # 注意 workflow_run 只在 release.yml 已存在于默认分支时才会触发，所以合并到 main 之后才生效。
-name: 发版
+name: 更新日志
 
 on:
   workflow_run:
@@ -26,22 +29,19 @@ on:
       tag:
         description: 已存在的标签，例如 v0.1.18
         required: true
-      draft:
-        description: 先创建草稿 Release
-        type: boolean
-        default: false
 
 concurrency:
   group: release-${{ github.event.workflow_run.head_branch || inputs.tag }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  # 只读：本工作流只生成更新日志工件，不创建或修改 Release。
+  contents: read
   pull-requests: read
 
 jobs:
   release:
-    name: 生成 Release
+    name: 生成更新日志
     # 镜像构建失败时不发版。
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
@@ -168,27 +168,23 @@ jobs:
         env:
           OUTPUT: ${{ runner.temp }}/notes.md
 
-      - name: 创建 Release
+      - name: 补完整对比链接
         if: steps.tag.outputs.skip != 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.tag }}
           PREVIOUS: ${{ steps.range.outputs.previous }}
           NOTES: ${{ runner.temp }}/notes.md
-          DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "::notice::Release $TAG 已存在，跳过"
-            exit 0
-          fi
           printf '\n[完整对比](%s/%s/compare/%s...%s)\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PREVIOUS" "$TAG" >> "$NOTES"
           cat "$NOTES"
-          if [ "${DRAFT:-false}" = "true" ]; then
-            gh release create "$TAG" --title "$TAG" --notes-file "$NOTES" --draft --verify-tag
-            echo "::notice::已创建草稿 Release $TAG"
-          else
-            gh release create "$TAG" --title "$TAG" --notes-file "$NOTES" --verify-tag
-            echo "::notice::已发布 Release $TAG"
-          fi
+
+      - name: 上传更新日志工件
+        if: steps.tag.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes-${{ steps.tag.outputs.tag }}
+          path: ${{ runner.temp }}/notes.md
+          if-no-files-found: error
+          retention-days: 90

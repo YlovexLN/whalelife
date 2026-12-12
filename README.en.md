@@ -53,6 +53,10 @@ The default persona is **鲸鲸** (Jingjing). Use **人格配置** (persona sett
 
 Prebuilt images are built by GitHub Actions for `amd64` and `arm64`, so the host does not need Node.js.
 
+> **When the image is available**: the image is built by this repository's **Docker 镜像** workflow on `v*` tag push.
+> Until a release tag has run, `:latest` does not exist and the commands below fail to pull.
+> In that case build from source instead — see the "从源码构建" section of [docker/README.md](docker/README.md).
+
 **Compose** — run from the repository root, using the bundled `docker-compose.yml`:
 
 ```bash
