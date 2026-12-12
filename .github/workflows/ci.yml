@@ -2,16 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 #
-# 交付检查：类型检查、多平台单元测试、镜像冒烟。推 main 与开 PR 都会运行，也可在 Actions
-# 页面手动触发（workflow_dispatch）当作冒烟自测。
-#
-# 单元测试在三个平台上跑：Linux x64、Linux arm64、Windows x64。不按开发机的平台裁剪，
-# 平台差异只能靠实跑发现。arm64 用的是 GitHub 托管的 ubuntu-24.04-arm（公共仓库免费）。
-#
-# npm test 运行 tests/*.test.ts 全部用例，已经包含 npm run test:compat 的插件兼容用例。
-# 通配符交给 Node 自己展开（Windows 的 cmd 不展开），所以三个平台的命令完全一致。
-#
-# 只改文档时不触发（见 paths-ignore）：.md、docs/、pr-assets/ 与许可文件都不影响运行行为。
+# 交付检查：类型检查、多平台单元测试、镜像冒烟。推 main / 开 PR / 手动都能触发。
+# 单测在 Linux x64、Linux arm64、Windows x64 三个平台实跑，不按开发机裁剪。
+# 只改文档不触发（见 paths-ignore）。
 name: CI
 
 on:

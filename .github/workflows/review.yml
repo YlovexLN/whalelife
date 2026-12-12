@@ -2,11 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 #
-# 本体审核：把 architecture/RELEASING.md 与 AGENTS.md 里维护者交付前逐项核对的内容
-# 自动化，PR 上自动跑。与 ci.yml 的分工：
-#   ci.yml     代码正确性——类型检查、全部单元测试、镜像冒烟
-#   review.yml 交付合规——仓库硬约束、版本一致性、插件兼容门槛、本体发行包
-# 两条都绿，才具备合并与发版的条件。
+# 本体审核：把 architecture/RELEASING.md 与 AGENTS.md 的交付前核对项自动化，PR 上自动跑。
+# 与 ci.yml 分工：ci.yml 管代码正确性，本工作流管交付合规。两条都绿才具备合并与发版条件。
 name: 本体审核
 
 on:
