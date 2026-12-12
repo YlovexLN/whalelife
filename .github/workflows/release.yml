@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 #
-# 更新日志：等「Docker 镜像」工作流把镜像构建完后自动运行，用 git-cliff 生成该标签的更新日志
+# 更新日志：推 v* 标签时运行，用 git-cliff 生成该标签的更新日志
 # （配置见 .github/cliff.toml），作为构建工件供维护者取用。也可以在 Actions 页面手动填标签补生成。
 #
 # 这里不创建、也不公开 GitHub Release。正式发版由人工按 architecture/RELEASING.md 执行：
@@ -17,13 +17,12 @@
 # 之所以自己查 PR：git-cliff 自带的 remote 功能只把 PR 号挂到合并提交上，
 # 直接推上去但属于某个 PR 的提交拿不到。
 #
-# 注意 workflow_run 只在 release.yml 已存在于默认分支时才会触发，所以合并到 main 之后才生效。
+# 标签触发：与「Docker 镜像」各自独立运行，互不阻塞；两边都读同一个 v* 标签。
 name: 更新日志
 
 on:
-  workflow_run:
-    workflows: ["Docker 镜像"]
-    types: [completed]
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -31,7 +30,7 @@ on:
         required: true
 
 concurrency:
-  group: release-${{ github.event.workflow_run.head_branch || inputs.tag }}
+  group: release-${{ github.ref_name || inputs.tag }}
   cancel-in-progress: false
 
 permissions:
@@ -42,8 +41,6 @@ permissions:
 jobs:
   release:
     name: 生成更新日志
-    # 镜像构建失败时不发版。
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -51,7 +48,7 @@ jobs:
         id: tag
         env:
           EVENT_NAME: ${{ github.event_name }}
-          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+          RUN_TAG: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
