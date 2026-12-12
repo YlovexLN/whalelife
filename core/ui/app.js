@@ -38,6 +38,28 @@ const pages = {
 };
 const $ = (id) => document.getElementById(id);
 const pinStorageKey = "whalelife.sidebar.pinnedPlugins";
+const pendingAttachmentsKey = "pending-attachments";
+const pendingAttachmentsLimit = 4 * 1024 * 1024;
+// 一个会话里最多挂几轮没确认的附件。后一轮失败不能盖掉前一轮。勘 2026-12-11
+const pendingAttachmentsPerSession = 5;
+function readPendingAttachments() {
+  const entries = Object.create(null);
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(pendingAttachmentsKey) || "{}");
+    const usable = (entry) =>
+      typeof entry?.text === "string" &&
+      Array.isArray(entry.images) &&
+      entry.images.every(image => typeof image?.dataUrl === "string" && typeof image?.mimeType === "string");
+    for (const [id, value] of Object.entries(stored)) {
+      // 一个会话可以挂多轮：新的存数组，老版本只存一条，读的时候归一成数组。
+      const list = (Array.isArray(value) ? value : [value]).filter(usable);
+      for (const entry of list)
+        if (typeof entry.clientId !== "string" || !/^web_[A-Za-z0-9_-]{4,40}$/.test(entry.clientId)) entry.clientId = null;
+      if (list.length) entries[id] = list;
+    }
+  } catch {}
+  return entries;
+}
 function readPinnedPlugins() {
   try {
     const value = JSON.parse(localStorage.getItem(pinStorageKey) || "[]");
@@ -78,6 +100,14 @@ class ConsoleApp {
     status: null,
     probes: {},
     messages: [],
+    pendingImages: [],
+    pendingAttachmentsBySession: readPendingAttachments(),
+    decodingBySession: Object.create(null),
+
+    // 一轮失败时的说明必须挺过一次会话重同步：
+    // syncSession 会拿服务端历史整份替换 messages，只挂在本地气泡里的说明活不过去。
+    // 所以另存一份，历史铺完之后再贴到末尾。勘 2026-12-09
+    sessionNotice: {},
     logs: [],
     logFollow: true,
     chatBusy: false,
@@ -478,6 +508,8 @@ class ConsoleApp {
       // 换会话才回到最新一条；同一会话刷新不动位置。
       this.pendingScrollBottom = true;
       this.chatScrolled = false;
+      // 图片草稿属于当前会话：切走就丢，免得带进另一个会话发出去。
+      this.state.pendingImages = [];
       if (this.viewTimer) clearTimeout(this.viewTimer);
     } else if (savedView?.atBottom) this.pendingScrollBottom = true;
     // 完成后会自动重取档案。只把本页收到的思考挂回同会话、同 ID 的助手回复。
@@ -497,6 +529,18 @@ class ConsoleApp {
     for (const message of this.state.messages) {
       if (message.role === "assistant" && reasoningById.has(message.id)) message.reasoning = reasoningById.get(message.id);
     }
+    // 每一轮各自核对：哪一轮的 id 出现在历史里就清哪一轮，别的轮次不受牵连。勘 2026-12-11
+    const landed = new Set(this.state.messages
+      .filter((message) => message.role === "user" && message.external_message_id)
+      .map((message) => message.external_message_id));
+    for (const entry of [...(this.state.pendingAttachmentsBySession?.[id] || [])])
+      if (entry.clientId && landed.has(entry.clientId)) this.clearPendingAttachments(id, entry.clientId);
+    this.renderPendingImages();
+
+
+    // 上一次失败留下的说明，历史里没有这条，铺完历史补回去。勘 2026-12-09
+    const notice = this.state.sessionNotice?.[id];
+    if (notice) this.state.messages.push({ role: "error", text: notice });
     // 一次就拉到头（会话不足一页）时前面确实一轮都没有，轮号从 1 起；
     // 还有更早的没拉，就先空着，等往前翻页时再数。（勘 2026-11-26）
     this.railPrefix = page.start === 0 ? 0 : undefined;
@@ -1206,6 +1250,8 @@ class ConsoleApp {
       if (!current()) return;
       if (kind === "logs") this.state.logs = [];
       this.updateConnection();
+      if (kind === "chat" && attempt > 0 && this.state.pendingAttachmentsBySession[this.state.session])
+        this.syncView();
       if (this.state.page === "chat") this.updateChatControls();
       if (this.state.page === "logs") this.render();
     };
@@ -1312,20 +1358,52 @@ class ConsoleApp {
           this.reply.id = data.messageId;
         this.turn = null;
         this.pendingNudge = null;
-        if (data.type === "done") this.pendingSend = null;
+        if (data.type === "done") {
+          const sent = this.pendingSend;
+          this.pendingSend = null;
+          // 这一轮成了，上一轮失败留下的说明不该还贴在末尾。按发出去的那个会话清，
+          // 不按此刻开着的那个——中途切走再切回来，不然会删错。勘 2026-12-09
+          const sid = sent?.session || this.state.session;
+          if (this.state.sessionNotice) delete this.state.sessionNotice[sid];
+          // 回执必须对应待确认的那次发送。
+          if (sent?.clientId && data.clientMessageId === sent.clientId) {
+            const rounds = this.state.pendingAttachmentsBySession[sid] || [];
+            if (rounds.some((entry) => entry.clientId === sent.clientId)) {
+              this.clearPendingAttachments(sid, sent.clientId);
+              if (sid === this.state.session) this.renderPendingAttachments();
+            }
+          }
+        }
         if (data.type === "error") {
-          // 这条没发出去：撤掉乐观上屏的气泡，把原文放回输入框，省得重打一遍
           const pending = this.pendingSend;
           this.pendingSend = null;
-          if (pending && this.state.messages[pending.index]?.role === "user")
-            this.state.messages.splice(pending.index, 1);
-          const box = $("chat-input");
-          if (pending && !(box?.value || this.state.chatDraft || "").trim()) {
-            if (box) box.value = pending.text;
-            this.state.chatDraft = pending.text;
+          // 服务端说 entered 的这轮已经交给会话了：历史里可能已经有这一条、工具也可能
+          // 已经跑过。这时再撤气泡回填，等于让用户顺手把同一条再发一遍。勘 2026-12-08
+          const sid = pending?.session || this.state.session;
+          this.rememberPendingAttachments(pending);
+          // 输入框里已经有字的话，"文字请从上面复制"这句就是废话；
+          // 纯图消息根本没有文字可复制，两种情况都不提。勘 2026-12-09
+          const textNote =
+            data.entered && (pending?.text || "").trim() && !($("chat-input")?.value || this.state.chatDraft || "").trim()
+              ? "；这条已经送进去了，别急着再发，文字请从上面那条气泡里复制"
+              : "";
+          if (!data.entered) {
+            // 确认真没发出去：撤掉乐观上屏的气泡，把原文放回输入框，省得重打一遍
+            if (pending && this.state.messages[pending.index]?.role === "user")
+              this.state.messages.splice(pending.index, 1);
+            const box = $("chat-input");
+            if (pending && !(box?.value || this.state.chatDraft || "").trim()) {
+              if (box) box.value = pending.text;
+              this.state.chatDraft = pending.text;
+            }
           }
-          this.state.messages.push({ role: "error", text: data.error });
-          this.toast(data.error, true);
+          this.state.messages.push({ role: "error", text: data.error + textNote });
+
+          // 这条本地气泡撑不过紧接着的会话重同步（历史整份替换）。
+          // 另存一份，等新一版历史铺上来再贴回去，别让图的下落一闪就没。勘 2026-12-09
+          if (textNote || pending?.images.length)
+            (this.state.sessionNotice ||= {})[sid] = data.error + textNote;
+          this.toast(data.error + textNote, true);
         }
         this.state.chatBusy = false;
         this.reply = null;
@@ -1338,10 +1416,13 @@ class ConsoleApp {
       if (!current()) return;
       this.updateConnection();
       if (kind === "chat" && this.state.chatBusy) {
-        this.state.messages.push({
-          role: "error",
-          text: "连接已断开，本次回复可能尚未完成。重新连接后可刷新页面查看保存记录。",
-        });
+        const pending = this.pendingSend;
+        this.pendingSend = null;
+        const sid = pending?.session || this.state.session;
+        this.rememberPendingAttachments(pending);
+        const text = "连接已断开，本次回复可能尚未完成。重新连接后可刷新页面查看保存记录。";
+        this.state.messages.push({ role: "error", text });
+        if (pending?.images.length) (this.state.sessionNotice ||= {})[sid] = text;
         this.state.chatBusy = false;
         this.reply = null;
         this.turn = null;
@@ -1415,11 +1496,179 @@ class ConsoleApp {
     }
     if ($("new-session")) $("new-session").disabled = this.state.chatBusy || this.sessionChanging;
   }
+  composerImages() {
+    return [...(this.state.pendingImages || [])];
+  }
+  rememberPendingAttachments(pending) {
+    if (!pending?.images.length) return;
+    const { session, text, images, clientId } = pending;
+    const list = (this.state.pendingAttachmentsBySession[session] ||= []);
+    const entry = { text, images, at: Date.now(), clientId: clientId || null };
+    // 同一轮会回调两次（先 error 再 onclose），按 clientId 认成同一条；
+    // 不同轮各占一条，谁也不盖谁。勘 2026-12-11
+    const seat = clientId ? list.findIndex((item) => item.clientId === clientId) : -1;
+    if (seat >= 0) list[seat] = entry;
+    else list.push(entry);
+    this.savePendingAttachments(entry);
+    if (session === this.state.session) this.renderPendingAttachments();
+  }
+  savePendingAttachments(newest) {
+    const entries = this.state.pendingAttachmentsBySession;
+    const imageRounds = Object.values(entries).flat().reverse()
+      .filter(entry => entry.images.length)
+      .sort((a, b) => b.at - a.at || Number(b === newest) - Number(a === newest));
+    const degraded = new Set();
+    const encoder = new TextEncoder();
+    const serialize = () => JSON.stringify(Object.fromEntries(Object.entries(entries).map(
+      ([id, list]) => [id, list.map(entry => {
+        if (degraded.has(entry)) return { ...entry, images: [], imagesDegraded: true };
+        if (!entry.images.length || !entry.imagesDegraded) return entry;
+        const saved = { ...entry };
+        delete saved.imagesDegraded;
+        return saved;
+      })],
+    )));
+
+    this.pendingAttachmentsSaveFailed = false;
+    let serialized = serialize();
+    while (encoder.encode(serialized).length > pendingAttachmentsLimit && imageRounds[degraded.size]) {
+      degraded.add(imageRounds[degraded.size]);
+      serialized = serialize();
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (encoder.encode(serialized).length > pendingAttachmentsLimit) break;
+      try {
+        sessionStorage.setItem(pendingAttachmentsKey, serialized);
+        // 当前页面仍能恢复原图，只在存储副本里省略降级轮次的图。
+        for (const entry of imageRounds) {
+          if (degraded.has(entry)) entry.imagesDegraded = true;
+          else delete entry.imagesDegraded;
+        }
+        return;
+      } catch {
+        const next = imageRounds[degraded.size];
+        if (attempt === 0 && next) {
+          degraded.add(next);
+          serialized = serialize();
+        }
+      }
+    }
+    this.pendingAttachmentsSaveFailed = true;
+  }
+  pendingRoundKey(entry, index) {
+    return entry?.clientId || "idx" + index;
+  }
+  // 按轮次清；不传 key 就整会话清。勘 2026-12-11
+  clearPendingAttachments(session, key) {
+    const list = this.state.pendingAttachmentsBySession[session];
+    if (!list) return;
+    if (key === undefined) delete this.state.pendingAttachmentsBySession[session];
+    else {
+      const left = list.filter((entry, index) => this.pendingRoundKey(entry, index) !== key);
+      if (left.length) this.state.pendingAttachmentsBySession[session] = left;
+      else delete this.state.pendingAttachmentsBySession[session];
+    }
+    this.savePendingAttachments();
+  }
+  // 把某一轮待确认的图放回待发区，放不下的留在原处。勘 2026-12-11
+  restorePendingRound(session, key) {
+    const list = this.state.pendingAttachmentsBySession[session] || [];
+    const pending = list.find((entry, index) => this.pendingRoundKey(entry, index) === key);
+    if (!pending) return;
+    const room = Math.max(0, 4 - this.state.pendingImages.length);
+    const back = pending.images.slice(0, room);
+    const left = pending.images.slice(room);
+    this.state.pendingImages.push(...back);
+    if (left.length) {
+      pending.images = left;
+      this.savePendingAttachments();
+      this.renderPendingImages();
+      this.renderPendingAttachments();
+      this.toast(`一次最多发送 4 张图片，先恢复 ${back.length} 张，还剩 ${left.length} 张留在这里`, true);
+      return;
+    }
+    const input = $("chat-input");
+    if (pending.text && input && input.value !== pending.text) {
+      const hasDraft = Boolean(input.value.trim());
+      input.value = hasDraft ? input.value + "\n" + pending.text : pending.text;
+      this.state.chatDraft = input.value;
+      if (hasDraft) this.toast("原配文已追加到输入框末尾");
+    }
+    this.clearPendingAttachments(session, key);
+    this.renderPendingImages();
+    this.renderPendingAttachments();
+  }
+  discardPendingRound(session, key) {
+    this.clearPendingAttachments(session, key);
+    this.renderPendingImages();
+    this.renderPendingAttachments();
+  }
+  renderPendingAttachments() {
+    const session = this.state.session;
+    const list = this.state.pendingAttachmentsBySession[session] || [];
+    let banner = $("pending-attachments");
+    if (!list.length) {
+      banner?.remove?.();
+      return;
+    }
+    const input = $("chat-input");
+    if (!input) return;
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = "pending-attachments";
+      input.before(banner);
+    }
+    const warning = this.pendingAttachmentsSaveFailed
+      ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "";
+    banner.innerHTML = warning + list.map((pending, index) => {
+      const key = this.pendingRoundKey(pending, index);
+      const when = list.length > 1
+        ? (index === list.length - 1 ? "最近那一轮" : "更早的一轮")
+        : "上次那一轮";
+      const degradedNote = pending.imagesDegraded === true
+        ? `<p class="pending-note">${pending.images.length ? "这一轮的图只在当前页面有效，刷新后无法恢复" : "这一轮的图未能保存，刷新后无法恢复"}</p>`
+        : "";
+      if (!pending.images.length && !pending.text)
+        // 存储超限时图被丢了、线索还在：这里也得给「丢弃」，不然这条永远清不掉。勘 2026-12-11
+        return `<section class="pending-round" data-pending-round="${e(key)}">
+        <p class="pending-note">${when}的附件没确认，去历史里看看</p>
+        ${degradedNote}
+        <button type="button" class="btn small" data-pending-action="discard" data-pending-key="${e(key)}">丢弃</button>
+      </section>`;
+      return `<section class="pending-round" data-pending-round="${e(key)}">
+        <p>${pending.images.length ? `${when}的 ${pending.images.length} 张图还没确认` : `${when}还剩一段配文可恢复`}，点下面「恢复」或「丢弃」</p>
+        ${degradedNote}
+        <div class="composer-images">${pending.images.map(image =>
+          `<figure class="pending-image"><img src="${e(image.dataUrl)}" alt="待确认图片"></figure>`,
+        ).join("")}</div>
+        <button type="button" class="btn small" data-pending-action="restore" data-pending-key="${e(key)}">恢复</button>
+        <button type="button" class="btn small" data-pending-action="discard" data-pending-key="${e(key)}">丢弃</button>
+      </section>`;
+    }).join("");
+    // 事件委托：一轮一块，按钮各自带 key，不靠 id 串。
+    banner.onclick = (event) => {
+      const button = event?.target?.closest?.("[data-pending-action]");
+      if (!button || !banner.contains?.(button)) return;
+      const key = button.dataset?.pendingKey;
+      if (!key) return;
+      if (button.dataset.pendingAction === "restore") this.restorePendingRound(session, key);
+      else this.discardPendingRound(session, key);
+    };
+  }
   sendMessage() {
     const text = ($("chat-input")?.value || "").trim();
-    if (!text || !this.chatConnected || $("send").disabled) return;
+    const session = this.state.session;
+    // 图还在解码：这一发既等不到它，换空数组又会把它判死。勘 2026-12-10
+    if (this.state.decodingBySession?.[session] > 0) return this.toast("图片还在处理，转完再发", true);
+    const images = this.composerImages();
+    if ((!text && !images.length) || !this.chatConnected || $("send").disabled) return;
+    if (images.length && !this.state.chatBusy &&
+        (this.state.pendingAttachmentsBySession[session]?.length || 0) >= pendingAttachmentsPerSession)
+      return this.toast("已有 5 轮附件待确认，请先恢复或丢弃其中一轮再发送图片", true);
     // 本轮还在跑：不排队、不新起一轮，直接并进当前回合让它中途改方向。
     if (this.state.chatBusy) {
+      // 补充只走文本：中途插话别再自带一堆二进制。
+      if (images.length) return this.toast("补充消息先别带图，等这轮跑完再发", true);
       // 稳定 ID：同一句重送不会写出两条历史，服务端按它去重。
       const messageId = "nudge_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
       this.chatWS.send(
@@ -1433,24 +1682,139 @@ class ConsoleApp {
       this.renderMessages();
       return;
     }
-    this.state.messages.push({ role: "user", text });
+    const clientId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    this.state.messages.push({ role: "user", text, images: images.map((image) => image.dataUrl) });
     // 记下这一条，服务端没接住时好把原文放回输入框
-    this.pendingSend = { text, index: this.state.messages.length - 1 };
+    this.pendingSend = { text, images, index: this.state.messages.length - 1, session: this.state.session, clientId };
     this.state.chatBusy = true;
     this.state.chatDraft = "";
+    this.state.pendingImages = [];
     this.reply = null;
     $("chat-input").value = "";
+    this.renderPendingImages();
     this.replyPersonaName = this.state.status.personaName;
     this.chatWS.send(
       JSON.stringify({
         session: this.state.session,
         expectedSession: this.state.session,
+        clientMessageId: clientId,
         text,
         persona: this.state.status.persona,
+        ...(images.length
+          ? { images: images.map((image) => ({ mimeType: image.mimeType, data: image.dataUrl.slice(image.dataUrl.indexOf(",") + 1) })) }
+          : {}),
       }),
     );
     this.updateChatControls();
     this.renderMessages();
+  }
+  /** 粘贴、拖拽、文件选择都走这里；超出 4 张或格式不对当场说清楚，不悄悄丢。 */
+  async addImages(files, source = "pick") {
+    const room = 4 - this.composerImages().length;
+    if (room <= 0) return this.toast("一次最多发送 4 张图片", true);
+    const usable = [...files].filter(
+      (file) =>
+        ["image/png", "image/jpeg", "image/webp", "image/bmp"].includes(file.type) ||
+        (source === "paste" && !file.type && file.size > 0),
+    );
+    if (!usable.length && source !== "paste") return this.toast("只支持 PNG、JPEG、WebP、BMP 图片", true);
+    const pending = this.state.pendingImages;
+    const session = this.state.session;
+    const current = () => pending === this.state.pendingImages && session === this.state.session;
+    let failed = null;
+    let skipped = false;
+    const decoding = this.state.decodingBySession;
+    decoding[session] = (decoding[session] || 0) + 1;
+    try {
+      for (const file of usable) {
+        if (!current()) return;
+        if (this.composerImages().length >= 4) {
+          skipped = true;
+          break;
+        }
+        try {
+          const image = await shrinkImage(file);
+          if (!current()) return;
+          if (this.composerImages().length < 4) pending.push(image);
+          else skipped = true;
+        } catch (error) {
+          failed = error;
+        }
+      }
+    } finally {
+      // return 也走这里：计数泄漏的话后面就一直发不出带图消息了。
+      if (--decoding[session] === 0) delete decoding[session];
+    }
+    // 不在浏览器拿不到图时去读宿主剪贴板：手机或另一台机器访问控制台时，
+    // 读的是运行宿主的 Windows 剪贴板，不是用户正在粘贴的那张，所以这里只提示、不代取。
+    if (current() && source === "paste" && (!usable.length || failed))
+      failed = Error((failed ? failed.message + "；" : "") + "剪贴板里没有可直接读取的图片。请把图片保存成文件再粘贴、拖入，或用「图片」按钮选择");
+    if (!current()) return;
+    if (failed) this.toast(failed.message, true);
+    else if (skipped) this.toast("一次最多发送 4 张图片", true);
+    this.renderPendingImages();
+  }
+  renderPendingImages() {
+    const strip = $("composer-images");
+    if (!strip) return;
+    this.renderPendingAttachments();
+    const images = this.composerImages();
+    strip.innerHTML = images
+      .map(
+        (image, index) =>
+          `<figure class="pending-image"><img src="${image.dataUrl}" alt="待发送图片"><button type="button" data-drop="${index}" title="移除">×</button></figure>`,
+      )
+      .join("");
+    strip.hidden = !images.length;
+    if (!images.length) return;
+    strip.querySelectorAll("[data-drop]").forEach((button) => {
+      button.onclick = () => {
+        this.state.pendingImages.splice(Number(button.dataset.drop), 1);
+        this.renderPendingImages();
+      };
+    });
+  }
+  bindImageComposer() {
+    const form = $("chat-form"), input = $("chat-input"), picker = $("image-input");
+    if (!form || !input) return;
+    this.renderPendingImages();
+    if (picker) {
+      picker.onchange = () => {
+        const files = [...picker.files];
+        picker.value = "";
+        this.addImages(files);
+      };
+    }
+    input.onpaste = (event) => {
+      const files = [...(event.clipboardData?.files || [])].filter(
+        (file) => file.type.startsWith("image/") || (!file.type && file.size > 0),
+      );
+      if (files.length) {
+        event.preventDefault();
+        return this.addImages(files, "paste");
+      }
+      // 没有图片文件：纯文本粘贴交给浏览器，别抢。
+      const typed = event.clipboardData?.getData("text") || "";
+      if (typed.trim()) return;
+      // 剪贴板里既没图也没字：可能只有位图，回头问系统剪贴板要。
+      event.preventDefault();
+      this.addImages([], "paste");
+    };
+    form.ondragover = (event) => {
+      event.preventDefault();
+      form.classList.add("dragging");
+    };
+    form.ondragleave = () => form.classList.remove("dragging");
+    form.ondrop = (event) => {
+      const files = [...(event.dataTransfer?.files || [])].filter((file) => file.type.startsWith("image/"));
+      event.preventDefault();
+      form.classList.remove("dragging");
+      if (!files.length) {
+        this.toast("拖进来的不是图片文件", true);
+        return;
+      }
+      this.addImages(files);
+    };
   }
   async newSession() {
     if (this.state.chatBusy || this.sessionChanging) return;
@@ -1777,5 +2141,133 @@ function messageRows(rows, positions) {
 
 }
 
+
+/** 读成 data URL。 */
+function readDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(Error("图片读取失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** 裸 DIB（缺 "BM" 文件头的位图）补一个文件头，浏览器才认得。微信截图走剪贴板常常给的是这个。 */
+async function dibToBmp(file) {
+  if (file.size < 64) return null;
+  const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+  if (head[0] === 0x42 && head[1] === 0x4d) return null;
+  const view = new DataView(head.buffer);
+  const headerSize = view.getUint32(0, true);
+  const bits = view.getUint16(14, true);
+  const compression = view.getUint32(16, true);
+  if (![40, 108, 124].includes(headerSize) || ![24, 32].includes(bits) || compression !== 0) return null;
+  const dib = new Uint8Array(await file.arrayBuffer());
+  const bmp = new Uint8Array(14 + dib.length);
+  const out = new DataView(bmp.buffer);
+  bmp[0] = 0x42;
+  bmp[1] = 0x4d;
+  out.setUint32(2, bmp.length, true);
+  out.setUint32(10, 14 + headerSize, true);
+  bmp.set(dib, 14);
+  return new Blob([bmp], { type: "image/bmp" });
+}
+
+/** 解一张图：先 createImageBitmap，再 <img>，最后试修补裸 DIB。三条都挂才报错。 */
+async function decodeImage(file, dataUrl) {
+  const viaBitmap = async (source) => {
+    if (typeof createImageBitmap !== "function") throw Error("no createImageBitmap");
+    const bitmap = await createImageBitmap(source);
+    return {
+      width: bitmap.width,
+      height: bitmap.height,
+      trust: source === file,
+      draw: (context, w, h) => context.drawImage(bitmap, 0, 0, w, h),
+    };
+  };
+  const viaImage = async (url) => {
+    const element = await new Promise((resolve, reject) => {
+      const probe = new Image();
+      probe.onload = () => resolve(probe);
+      probe.onerror = () => reject(Error("decode"));
+      probe.src = url;
+    });
+    return {
+      width: element.naturalWidth,
+      height: element.naturalHeight,
+      trust: url === dataUrl,
+      draw: (context, w, h) => context.drawImage(element, 0, 0, w, h),
+    };
+  };
+  try {
+    return await viaBitmap(file);
+  } catch {}
+  try {
+    return await viaImage(dataUrl);
+  } catch {}
+  const repaired = await dibToBmp(file);
+  if (repaired) {
+    try {
+      return await viaBitmap(repaired);
+    } catch {}
+    try {
+      return await viaImage(await readDataUrl(repaired));
+    } catch {}
+  }
+  const hint = repaired ? "已试过补文件头修裸位图" : "剪贴板给的图数据常是残缺的";
+  throw Error(
+    `图片无法解码（${file.type || "类型未知"}，${Math.max(1, Math.round(file.size / 1024))} KB）——${hint}，改用「图片」按钮直接选文件试试`,
+  );
+}
+
+/** 超过 1600px 或 2MiB 才重编码；小图原样送，截图里的字不会被压糊。 */
+async function shrinkImage(file) {
+  if (file.size > 6 * 1024 * 1024) throw Error("单张图片需在 6MiB 以内");
+  const dataUrl = await readDataUrl(file);
+  const image = await decodeImage(file, dataUrl);
+  const scale = Math.min(1, 1600 / Math.max(image.width, image.height));
+  const passThrough = ["image/png", "image/jpeg", "image/webp"].includes(file.type);
+  if (image.trust && passThrough && scale === 1 && file.size <= 2 * 1024 * 1024)
+    return { mimeType: file.type, dataUrl };
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(image.width * scale));
+  canvas.height = Math.max(1, Math.round(image.height * scale));
+  const context = canvas.getContext("2d");
+  if (!image.trust) {
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  image.draw(context, canvas.width, canvas.height);
+  const type = file.type === "image/png" || !image.trust ? "image/png" : "image/jpeg";
+  const shrunk = canvas.toDataURL(type, 0.9);
+  const prefixLength = shrunk.indexOf(",") + 1;
+  if (!prefixLength || prefixLength === shrunk.length) throw Error("图片编码失败");
+  const padding = shrunk.endsWith("==") ? 2 : shrunk.endsWith("=") ? 1 : 0;
+  const bytes = (shrunk.length - prefixLength) * 3 / 4 - padding;
+  if (bytes > 4 * 1024 * 1024) throw Error("图片压缩后仍超过 4MiB");
+  return { mimeType: type, dataUrl: shrunk };
+}
+function installImageZoom() {
+  // 没有 DOM 的环境（测试桩、纯逻辑跑）直接跳过，别在顶层抛。
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return;
+  const box = document.createElement("div");
+  box.className = "image-zoom";
+  box.hidden = true;
+  box.innerHTML = '<img alt="放大查看">';
+  document.body.appendChild(box);
+  const close = () => { box.hidden = true; box.querySelector("img").src = ""; };
+  box.onclick = close;
+  document.addEventListener("keydown", (evt) => { if (evt.key === "Escape") close(); });
+  document.addEventListener("click", (evt) => {
+    const img = evt.target.closest && evt.target.closest(".bubble img, .messages img");
+    if (!img || !img.src) return;
+    evt.preventDefault();
+    box.querySelector("img").src = img.src;
+    box.hidden = false;
+  });
+
+}
+
 const app = new ConsoleApp();
 app.start();
+installImageZoom();
