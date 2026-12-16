@@ -12,7 +12,10 @@ export type RouteId =
   | "chat"
   | "memory"
   | "plugins"
+  | "store"
   | "logs"
+  | "system"
+  | "plugin-page"
 
 export interface NavItem {
   id: RouteId
@@ -41,38 +44,64 @@ export const navigation: NavGroup[] = [
     label: "管理",
     items: [
       { id: "memory", label: "记忆管理", icon: "database", description: "事实、日记、摘要与备份" },
-      { id: "plugins", label: "插件管理", icon: "puzzle", description: "安装、启停与插件页面" },
+      { id: "plugins", label: "插件管理", icon: "puzzle", description: "启停、重载与插件页面" },
+      { id: "store", label: "插件商店", icon: "spark", description: "浏览、安装、卸载与更新插件" },
       { id: "logs", label: "运行日志", icon: "terminal", description: "宿主与插件的运行记录" },
+      { id: "system", label: "系统设置", icon: "monitor", description: "本体更新、访问、网络与缓存诊断" },
     ],
   },
 ]
 
 const allItems = navigation.flatMap((group) => group.items)
 
+const PLUGIN_PREFIXES = ["extension:", "plugin:"]
+
+/** 旧控制台把插件页面编码在 hash 里（#extension:<path> / #plugin:<id>），保持兼容。 */
+export function isPluginPageHash(raw: string) {
+  return PLUGIN_PREFIXES.some((prefix) => raw.startsWith(prefix))
+}
+
 function parseHash(hash: string): RouteId {
   const raw = hash.replace(/^#\/?/, '').split('?')[0]
+  if (isPluginPageHash(raw)) return "plugin-page"
   const direct = allItems.find((item) => item.id === raw)
   return direct ? direct.id : "overview"
 }
 
-export const routeId = ref<RouteId>(
-  parseHash(typeof window === "undefined" ? "" : window.location.hash),
-)
+export const rawHash = ref(typeof window === "undefined" ? "" : window.location.hash)
 
-export const route = computed(
-  () => allItems.find((item) => item.id === routeId.value) ?? allItems[0],
-)
+export const routeId = ref<RouteId>(parseHash(rawHash.value))
+
+export const route = computed<NavItem>(() => {
+  if (routeId.value === "plugin-page") {
+    return { id: "plugin-page", label: "插件页面", icon: "puzzle", description: "插件注册的独立页面" }
+  }
+  return allItems.find((item) => item.id === routeId.value) ?? allItems[0]
+})
+
+export const pluginHash = computed(() => {
+  const raw = rawHash.value.replace(/^#\/?/, "").split("?")[0]
+  if (!isPluginPageHash(raw)) return null
+  const [kind, ...rest] = raw.split(":")
+  const value = rest.join(":")
+  try {
+    return { kind, value: decodeURIComponent(value) }
+  } catch {
+    return null
+  }
+})
 
 export function navigate(id: RouteId) {
-  if (window.location.hash !== '#' + id) window.location.hash = '#' + id
+  if (window.location.hash !== "#" + id) window.location.hash = "#" + id
   routeId.value = id
 }
 
 export function startRouter() {
   const sync = () => {
+    rawHash.value = window.location.hash
     routeId.value = parseHash(window.location.hash)
   }
-  window.addEventListener('hashchange', sync)
+  window.addEventListener("hashchange", sync)
   sync()
   return () => window.removeEventListener("hashchange", sync)
 }

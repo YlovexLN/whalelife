@@ -41,6 +41,42 @@ const sampleStatus = {
   pluginPages: [{ path: "/plugins/magpie/settings", title: "Magpie 设置" }],
 }
 
+const sampleHostUpdate = {
+  current: "0.1.26",
+  latest: { version: "0.1.27", url: "https://github.com/iinukami/whalelife/releases/tag/v0.1.27" },
+  lastCheckedAt: "2026-12-17 01:40",
+  checked: true,
+  phase: "idle",
+  supported: true,
+  lastResult: { status: "updated", version: "0.1.26", message: "已更新到 v0.1.26", at: "2026-12-16 22:10" },
+}
+
+const sampleConsoleAccess = {
+  revision: "rev-1",
+  lanEnabled: false,
+  address: "",
+  interfaces: [{ name: "eth0", address: "192.168.1.20" }],
+  localUrl: "http://127.0.0.1:9270",
+  hasPassword: false,
+  lanUrls: [],
+}
+
+const sampleNetwork = {
+  revision: "rev-1",
+  settings: { enabled: false, url: "", no_proxy: "", download_mode: "multi", mirror_url: "" },
+  effective: { enabled: false, source: null, url: "", noProxy: [] },
+}
+
+const sampleCatalogMarket = {
+  official: [
+    { id: "qq", version: "0.6.10", name: "QQ 接入", author: "iinukami", description: "通过官方 QQ 机器人接入群聊与私聊消息。", repository: "https://github.com/iinukami/whalelife-plugin-qqbot", dependencies: [] },
+    { id: "magpie", version: "0.4.2", name: "Magpie 网关", author: "iinukami", description: "把模型目录、网页搜索与 MCP 工具接入 WhaleLife。", repository: "https://github.com/iinukami/whalelife-plugin-magpie", dependencies: [] },
+  ],
+  community: [
+    { id: "surf", version: "0.1.2", name: "网上冲浪", author: "community", description: "网页浏览与搜索能力。", repository: "https://github.com/example/surf", dependencies: [], stars: 42, collected: "2026-12-01" },
+  ],
+}
+
 const sampleConfig = {
   revision: "rev-1",
   timezone: "Asia/Shanghai",
@@ -141,6 +177,41 @@ const server = createServer(async (request, response) => {
     const body = JSON.stringify(sampleStatus)
     response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
     response.end(body)
+    return
+  }
+  if (url.pathname === "/api/host-update") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify(sampleHostUpdate))
+    return
+  }
+  if (url.pathname === "/api/console/access") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify(sampleConsoleAccess))
+    return
+  }
+  if (url.pathname === "/api/network") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify(sampleNetwork))
+    return
+  }
+  if (url.pathname === "/api/market-catalog") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify(sampleCatalogMarket))
+    return
+  }
+  if (url.pathname === "/api/official-plugins") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify({ plugins: [], recognizedRuntimeIds: [] }))
+    return
+  }
+  if (url.pathname === "/api/community-plugins") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify({ plugins: [] }))
+    return
+  }
+  if (url.pathname === "/api/plugin-updates") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify({ updates: [], checked: false }))
     return
   }
   if (url.pathname === "/api/logs") {

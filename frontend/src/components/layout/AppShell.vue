@@ -3,13 +3,16 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import AppSidebar from './AppSidebar.vue'
 import AppTopbar from './AppTopbar.vue'
 import OverviewView from '@/views/OverviewView.vue'
-import ModelsView from '@/views/ModelsView.vue'
+import ModelServicesView from '@/views/ModelServicesView.vue'
 import BindingsView from '@/views/BindingsView.vue'
 import PersonasView from '@/views/PersonasView.vue'
 import MemoryView from '@/views/MemoryView.vue'
 import ChatView from '@/views/ChatView.vue'
 import PluginsView from '@/views/PluginsView.vue'
 import LogsView from '@/views/LogsView.vue'
+import PluginStoreView from '@/views/PluginStoreView.vue'
+import PluginPageView from '@/views/PluginPageView.vue'
+import SystemSettingsView from '@/views/SystemSettingsView.vue'
 import PlaceholderView from '@/views/PlaceholderView.vue'
 import { route, startRouter } from '@/lib/router'
 
@@ -41,13 +44,16 @@ onUnmounted(() => stopRouter())
       />
       <main id="content" tabindex="-1" class="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6 xl:p-8">
         <OverviewView v-if="route.id === 'overview'" :status="status" @refresh="emit('refresh')" />
-        <ModelsView v-else-if="route.id === 'models'" :status="status" />
+        <ModelServicesView v-else-if="route.id === 'models'" />
         <BindingsView v-else-if="route.id === 'bindings'" />
         <PersonasView v-else-if="route.id === 'personas'" />
         <MemoryView v-else-if="route.id === 'memory'" />
         <ChatView v-else-if="route.id === 'chat'" />
         <PluginsView v-else-if="route.id === 'plugins'" :status="status" @refresh="emit('refresh')" />
         <LogsView v-else-if="route.id === 'logs'" />
+        <PluginStoreView v-else-if="route.id === 'store'" />
+        <SystemSettingsView v-else-if="route.id === 'system'" />
+        <PluginPageView v-else-if="route.id === 'plugin-page'" />
         <PlaceholderView v-else :title="route.label" :description="route.description" />
       </main>
     </div>

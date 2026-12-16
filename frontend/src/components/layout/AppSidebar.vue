@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import Icon from '@/components/ui/Icon.vue'
 import ThemeToggle from './ThemeToggle.vue'
-import { navigation, navigate, routeId } from '@/lib/router'
+import { navigation, navigate, routeId, pluginHash } from '@/lib/router'
 import { cn } from '@/lib/utils'
 
 const props = withDefaults(defineProps<{ open?: boolean; status?: any }>(), { open: false, status: null })
@@ -20,6 +20,22 @@ const modelCount = computed(() => {
   const models = props.status?.models
   return Array.isArray(models) ? models.length : 0
 })
+
+// 插件页面导航：只列出已注册且 navigation:true 的页面，与旧控制台一致。
+const pluginPages = computed<any[]>(() => {
+  const pages = props.status?.pluginPages
+  if (!Array.isArray(pages)) return []
+  const active = new Set((Array.isArray(props.status?.plugins) ? props.status.plugins : []).filter((plugin: any) => plugin?.status === "active").map((plugin: any) => plugin.id))
+  return pages.filter((page: any) => page?.navigation === true && active.has(page.owner))
+})
+
+function pageHref(path: string) {
+  return "#extension:" + encodeURIComponent(path)
+}
+
+function pageActive(path: string) {
+  return pluginHash.value?.kind === "extension" && pluginHash.value.value === path
+}
 </script>
 
 <template>
@@ -61,6 +77,25 @@ const modelCount = computed(() => {
             v-if="item.id === 'models' && modelCount > 0"
             class="ml-auto rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-secondary-foreground"
           >{{ modelCount }}</span>
+        </a>
+      </nav>
+    </template>
+
+    <template v-if="pluginPages.length">
+      <p class="px-3 pb-1.5 pt-3 text-[11px] font-semibold uppercase leading-4 tracking-wider text-muted-foreground">
+        插件页面
+      </p>
+      <nav class="grid gap-1" aria-label="插件页面导航">
+        <a
+          v-for="page in pluginPages"
+          :key="page.path"
+          :href="pageHref(page.path)"
+          :aria-current="pageActive(page.path) ? 'page' : undefined"
+          :class="cn('flex min-w-0 items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] transition-colors', pageActive(page.path) ? 'bg-primary-soft font-semibold text-accent-foreground' : 'font-normal text-muted-foreground hover:bg-accent hover:text-accent-foreground')"
+          @click="emit('close')"
+        >
+          <Icon name="puzzle" class="size-[18px]" />
+          <span class="truncate">{{ page.title || page.path }}</span>
         </a>
       </nav>
     </template>
