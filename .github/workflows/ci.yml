@@ -96,7 +96,7 @@ jobs:
       - name: 准备 pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 12
 
       - name: 准备 Node 24
         uses: actions/setup-node@v4
