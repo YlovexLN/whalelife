@@ -43,6 +43,7 @@
 - 原创代码采用 AGPL-3.0-only；生产源码和构建脚本保留版权、SPDX 与 LICENSE-ADDITIONAL 引用声明。新增原创源码沿用相同声明，第三方材料保留自身许可，冻结兼容样本仍禁止改写。发行包须携带 LICENSE、LICENSE-ADDITIONAL、NOTICE.md 与 THIRD_PARTY_NOTICES.md；不得将私人配置、记忆或密钥当作“对应源码”发布。分仓、进程隔离不自动构成许可豁免。
 
 - 核心契约/生命周期改动运行 `npm run test:compat` 与 `npm run check`，以及改动涉及的专项测试。测试失败不得交付或发布。
+- 改动控制台前端（`frontend/`）后，在 `frontend` 目录运行 `pnpm run typecheck` 与 `pnpm run build`，并提交 `core/ui` 的构建产物（`console.js`、`style.css`、`theme-init.js`、`index.html`）。发行包与镜像只收 Git 跟踪文件，运行期不执行 pnpm 或前端构建；新增前端资源还要同步 `core/web.ts` 的 `/ui/` 白名单。
 - `tests/fixtures/plugin-contract/2026-10-29/` 是冻结旧插件，不得为迁就主干改动修改其代码、manifest、摘要值或弱化旧断言。新增契约另加样本，旧样本继续验证。
 - 插件开发只改本插件、相应测试和文档；同时验证声明支持的最低宿主版本和当前宿主。不能把修改主干作为插件修复的一部分。当前缺少的能力如实说明，不通过私有接口绕过。
 - 不把演示插件装入正式环境，不调用真实模型或写正式记忆来跑回归。不运行 `tests/acceptance.ts`。
