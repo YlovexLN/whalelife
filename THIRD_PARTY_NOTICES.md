@@ -11,3 +11,13 @@
 | `undici` | `MIT` |
 | `ws` | `MIT` |
 | `yaml` | `ISC` |
+
+控制台前端（`frontend/`）的依赖会被打包进 `core/ui/console.js`，随本体一同分发：
+
+| 前端打包依赖 | 许可声明（已安装版本） |
+| --- | --- |
+| `vue`（含 `@vue/*` 运行时与编译器） | `MIT` |
+| `reka-ui` | `MIT` |
+| `tailwind-merge` | `MIT` |
+| `clsx` | `MIT` |
+| `class-variance-authority` | `Apache-2.0` |

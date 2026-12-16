@@ -85,6 +85,41 @@ jobs:
       - name: node --test
         run: npm test
 
+  console:
+    name: 控制台前端
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 准备 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: 准备 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: 类型检查
+        working-directory: frontend
+        run: pnpm run typecheck
+
+      - name: 构建并核对产物已提交
+        run: |
+          cd frontend
+          pnpm run build
+          cd ..
+          git diff --exit-code -- core/ui || (echo "core/ui 构建产物与源码不一致，请重新 pnpm build 并提交" && exit 1)
+
   image:
     name: 镜像冒烟
     runs-on: ubuntu-latest

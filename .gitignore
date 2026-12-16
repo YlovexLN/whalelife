@@ -10,6 +10,7 @@ config/*
 # ===== 依赖与构建 =====
 node_modules/
 dist/
+# 前端构建产物直接写进 core/ui 并随主仓跟踪，这里不忽略
 
 # ===== 系统杂项 =====
 .DS_Store

@@ -1,8 +1,8 @@
-<script setup vapor lang="ts">
 /*! Copyright (c) 2026 iinukami and contributors.
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+<script setup vapor lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -18,6 +18,11 @@ const PAGE_SIZE = 40
 const DISCONNECT_NOTICE = '连接已断开，本次回复可能尚未完成。重新连接后会自动重新载入会话历史。'
 const STOP_NOTICE = '当前对话协议不支持中途停止已开始的回复，请等待本轮完成。'
 const READY_NOTICE = '连接尚未就绪，请稍候再发送。'
+// 与服务端 core/web.ts 的 saveUploads 一致：最多 4 张、单张 4MiB、合计 16MiB，仅 PNG/JPEG/WebP。
+const MAX_IMAGES = 4
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024
+const MAX_TOTAL_BYTES = 16 * 1024 * 1024
+const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"]
 
 interface SessionItem { id: string; name: string; updatedAt: string }
 interface HistoryRow { type?: string; role?: string; text?: string; ts?: string; id?: string }
@@ -28,10 +33,11 @@ interface HistoryPage {
   end?: number
   hasMore?: boolean
 }
-interface ChatMessage { key: string; role: "user" | "assistant"; text: string; ts: string; reasoning?: string }
+interface Attachment { id: string; name: string; mimeType: string; size: number; dataUrl: string; base64: string }
+interface ChatMessage { key: string; role: "user" | "assistant"; text: string; ts: string; reasoning?: string; images?: string[] }
 interface ReasoningRound { number: number; text: string; visible: boolean }
 interface StreamState { sessionId: string; turn: string; text: string; rounds: ReasoningRound[]; clientMessageId: string }
-interface PendingSend { clientMessageId: string; text: string; sessionId: string }
+interface PendingSend { clientMessageId: string; text: string; sessionId: string; images: Attachment[] }
 interface MessagePart { kind: "text" | "img" | "voice"; value: string }
 
 const sessions = ref<SessionItem[]>([])
@@ -51,6 +57,12 @@ const turnError = ref("")
 const hint = ref("")
 const connection = ref<"connecting" | "open" | "closed">("connecting")
 const nearBottom = ref(true)
+// 输入区附件与拖拽状态。
+const attachments = ref<Attachment[]>([])
+const attachError = ref("")
+const dragActive = ref(false)
+// 图片/音频加载失败记录：失败后在原位显示占位与路径文本。
+const failedMedia = ref<Set<string>>(new Set())
 // 规范 6.1：对话页要占满剩余视口高度且不出现双滚动条。先给一个近似值，挂载后按实际页头/顶栏高度测量。
 const panelHeight = ref("calc(100dvh - 11rem)")
 
@@ -66,11 +78,33 @@ let scrollArmed = false
 let rootEl: HTMLElement | null = null
 let panelEl: HTMLElement | null = null
 let scrollEl: HTMLElement | null = null
+let fileInputEl: HTMLInputElement | null = null
 let resizeObserver: ResizeObserver | undefined
+// 本轮补充（append）在途记录：messageId -> 原文，回执失败时据此把原文放回输入框。
+const pendingAppends = new Map<string, string>()
 
 const busy = computed(() => pendingSend.value !== null || stream.value !== null)
 const streamText = computed(() => stream.value?.text ?? "")
 const streamReasoning = computed(() => (stream.value ? reasoningText(stream.value.rounds) : ""))
+// 收到 started 且未 done 时，stream.turn 才有值：此时输入区切换为「补充本轮」。
+const appendMode = computed(() => stream.value !== null && stream.value.turn !== "" && connection.value === "open")
+const canAppend = computed(() =>
+  appendMode.value &&
+  composer.value.trim().length > 0 &&
+  !switching.value &&
+  sessionId.value !== "",
+)
+const canSend = computed(() =>
+  (composer.value.trim().length > 0 || attachments.value.length > 0) &&
+  !busy.value &&
+  !switching.value &&
+  !loadingHistory.value &&
+  connection.value === "open" &&
+  sessionId.value !== "",
+)
+const canAttach = computed(() =>
+  !appendMode.value && !busy.value && !switching.value && connection.value === "open" && sessionId.value !== "",
+)
 const panelStyle = computed(() => ({ height: panelHeight.value }))
 const sessionOptions = computed<SessionItem[]>(() => {
   const items = sessions.value
@@ -78,17 +112,11 @@ const sessionOptions = computed<SessionItem[]>(() => {
   if (!current || items.some((item) => item.id === current)) return items
   return [{ id: current, name: current, updatedAt: "" }, ...items]
 })
-const canSend = computed(() =>
-  composer.value.trim().length > 0 &&
-  !busy.value &&
-  !switching.value &&
-  !loadingHistory.value &&
-  connection.value === "open" &&
-  sessionId.value !== "",
-)
-const composerPlaceholder = computed(() =>
-  connection.value === "open" ? "输入消息…" : "正在连接对话服务…",
-)
+const composerPlaceholder = computed(() => {
+  if (connection.value !== "open") return "正在连接对话服务…"
+  if (appendMode.value) return "本轮进行中：输入补充内容，Enter 并入本轮…"
+  return "输入消息…"
+})
 const connectionLabel = computed(() => {
   if (connection.value === "open") return "已连接"
   if (connection.value === "connecting") return "正在连接对话服务…"
@@ -96,6 +124,9 @@ const connectionLabel = computed(() => {
 })
 const connectionDotClass = computed(() =>
   connection.value === "open" ? "bg-success" : connection.value === "connecting" ? "bg-warning" : "bg-destructive",
+)
+const enterHint = computed(() =>
+  appendMode.value ? "· Enter 补充本轮，Shift+Enter 换行" : "· Enter 发送，Shift+Enter 换行",
 )
 const errorBanner = computed(() => loadError.value || actionError.value)
 
@@ -105,6 +136,7 @@ function asElement(value: unknown) {
 function setRootEl(value: unknown) { rootEl = asElement(value) }
 function setPanelEl(value: unknown) { panelEl = asElement(value) }
 function setScrollEl(value: unknown) { scrollEl = asElement(value) }
+function setFileInput(value: unknown) { fileInputEl = value instanceof HTMLInputElement ? value : null }
 
 function errorText(caught: any, fallback: string) {
   const message = caught && typeof caught.message === "string" ? caught.message.trim() : ""
@@ -137,6 +169,16 @@ function messageParts(text: string): MessagePart[] {
 
 function mediaUrl(path: string) {
   return "/api/media?path=" + encodeURIComponent(path)
+}
+
+function isMediaFailed(path: string) {
+  return failedMedia.value.has(path)
+}
+function markMediaFailed(path: string) {
+  if (failedMedia.value.has(path)) return
+  const next = new Set(failedMedia.value)
+  next.add(path)
+  failedMedia.value = next
 }
 
 // 规范 3.3：时间戳等数字一律 tabular-nums，不显示时区后缀避免歧义。
@@ -235,6 +277,289 @@ function onResize() {
   measure()
 }
 
+// ---- 轻量安全 Markdown：先整体转义，再只套用白名单标签，绝不把未转义内容送进 v-html ----
+function escapeHtml(input: string) {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+function renderInline(input: string): string {
+  if (!input) return ""
+  const store: string[] = []
+  const NUL = String.fromCharCode(0)
+  const protect = (html: string) => {
+    const token = NUL + "T" + store.length + NUL
+    store.push(html)
+    return token
+  }
+  let out = input
+  // 行内代码：先保护，避免被强调/链接语法拆坏。输入已转义。
+  out = out.replace(/`([^`\n]+)`/g, (_match, code: string) =>
+    protect('<code class="rounded bg-muted px-1 py-0.5 font-mono text-[12px]">' + code + "</code>"),
+  )
+  // 链接：仅允许 http/https；其它协议保留为纯文本。
+  out = out.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (match, label: string, url: string) => {
+    if (!/^https?:\/\//i.test(url)) return match
+    return protect('<a href="' + url + '" target="_blank" rel="noopener noreferrer" class="text-primary underline underline-offset-2 break-all">' + label + "</a>")
+  })
+  // 粗体
+  out = out.replace(/\*\*([^\n]+?)\*\*/g, (_match, text: string) => '<strong class="font-semibold">' + text + "</strong>")
+  out = out.replace(/__([^\n]+?)__/g, (_match, text: string) => '<strong class="font-semibold">' + text + "</strong>")
+  // 斜体（限定边界，减少对普通下划线的误伤）
+  out = out.replace(/(^|[^*\w])\*([^*\n]+?)\*(?=[^*\w]|$)/g, (_match, lead: string, text: string) => lead + "<em>" + text + "</em>")
+  out = out.replace(/(^|[^_\w])_([^_\n]+?)_(?=[^_\w]|$)/g, (_match, lead: string, text: string) => lead + "<em>" + text + "</em>")
+  const restore = new RegExp(NUL + "T(\\d+)" + NUL, "g")
+  out = out.replace(restore, (_match, index: string) => store[Number(index)] ?? "")
+  return out
+}
+
+function renderMarkdown(source: string): string {
+  const text = typeof source === "string" ? source.replace(/\r\n?/g, "\n") : ""
+  if (!text) return ""
+  const lines = text.split("\n")
+  const out: string[] = []
+  let para: string[] = []
+  const flushPara = () => {
+    if (!para.length) return
+    const joined = para.map((line) => renderInline(escapeHtml(line))).join("<br>")
+    out.push('<p class="my-1.5 leading-relaxed first:mt-0 last:mb-0">' + joined + "</p>")
+    para = []
+  }
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    // 围栏代码块
+    const fence = /^\s*```(.*)$/.exec(line)
+    if (fence) {
+      flushPara()
+      const codeLines: string[] = []
+      i += 1
+      const closeRe = /^\s*```\s*$/
+      while (i < lines.length && !closeRe.test(lines[i])) {
+        codeLines.push(lines[i])
+        i += 1
+      }
+      i += 1
+      out.push('<pre class="my-2 overflow-x-auto rounded-lg border border-border bg-muted p-3 font-mono text-[12px] leading-relaxed"><code>' + escapeHtml(codeLines.join("\n")) + "</code></pre>")
+      continue
+    }
+    // 标题
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line)
+    if (heading) {
+      flushPara()
+      const level = heading[1].length
+      const sizes = [
+        "text-lg font-semibold tracking-tight",
+        "text-base font-semibold tracking-tight",
+        "text-sm font-semibold",
+        "text-sm font-semibold",
+        "text-sm font-semibold",
+        "text-sm font-semibold",
+      ]
+      out.push('<p class="' + sizes[level - 1] + ' mt-3 mb-1.5 first:mt-0">' + renderInline(escapeHtml(heading[2])) + "</p>")
+      i += 1
+      continue
+    }
+    // 分隔线
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      flushPara()
+      out.push('<hr class="my-3 border-border" />')
+      i += 1
+      continue
+    }
+    // 引用
+    if (/^\s*>\s?/.test(line)) {
+      flushPara()
+      const buf: string[] = []
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        buf.push(lines[i].replace(/^\s*>\s?/, ""))
+        i += 1
+      }
+      out.push('<blockquote class="my-2 border-l-2 border-border pl-3 text-muted-foreground">' + buf.map((item) => '<p class="my-1 leading-relaxed">' + renderInline(escapeHtml(item)) + "</p>").join("") + "</blockquote>")
+      continue
+    }
+    // 无序列表
+    if (/^\s*[-*+]\s+/.test(line)) {
+      flushPara()
+      const items: string[] = []
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*+]\s+/, ""))
+        i += 1
+      }
+      out.push('<ul class="my-1.5 list-disc space-y-0.5 pl-5">' + items.map((item) => '<li class="leading-relaxed">' + renderInline(escapeHtml(item)) + "</li>").join("") + "</ul>")
+      continue
+    }
+    // 有序列表
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      flushPara()
+      const items: string[] = []
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+[.)]\s+/, ""))
+        i += 1
+      }
+      out.push('<ol class="my-1.5 list-decimal space-y-0.5 pl-5">' + items.map((item) => '<li class="leading-relaxed">' + renderInline(escapeHtml(item)) + "</li>").join("") + "</ol>")
+      continue
+    }
+    // 空行
+    if (/^\s*$/.test(line)) {
+      flushPara()
+      i += 1
+      continue
+    }
+    para.push(line)
+    i += 1
+  }
+  flushPara()
+  return out.join("")
+}
+
+// ---- 附件（图片上传）：本地预览 + 上限校验 + base64 ----
+function uid() {
+  return "a_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "")
+    reader.onerror = () => reject(reader.error ?? new Error("读取失败"))
+    reader.readAsDataURL(file)
+  })
+}
+
+function validateAttachments(list: Attachment[]): string {
+  if (list.length > MAX_IMAGES) return "一次最多发送 " + MAX_IMAGES + " 张图片"
+  let total = 0
+  for (const att of list) {
+    if (!ALLOWED_IMAGE_TYPES.includes(att.mimeType)) return "只支持 PNG、JPEG、WebP 图片"
+    if (att.size > MAX_IMAGE_BYTES) return "单张图片需在 4MiB 以内"
+    total += att.size
+  }
+  if (total > MAX_TOTAL_BYTES) return "图片合计需在 16MiB 以内"
+  return ""
+}
+
+async function addFiles(files: File[]) {
+  attachError.value = ""
+  for (const file of files) {
+    if (appendMode.value) {
+      attachError.value = "本轮进行中不能追加图片，请在本轮结束后再发送。"
+      return
+    }
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      attachError.value = "只支持 PNG、JPEG、WebP 图片"
+      continue
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      attachError.value = "单张图片需在 4MiB 以内"
+      continue
+    }
+    if (attachments.value.length >= MAX_IMAGES) {
+      attachError.value = "一次最多发送 " + MAX_IMAGES + " 张图片"
+      break
+    }
+    let total = 0
+    for (const att of attachments.value) total += att.size
+    if (total + file.size > MAX_TOTAL_BYTES) {
+      attachError.value = "图片合计需在 16MiB 以内"
+      continue
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file)
+      const comma = dataUrl.indexOf(",")
+      if (comma < 0) {
+        attachError.value = "读取图片失败，请重试"
+        continue
+      }
+      const meta = dataUrl.slice(5, comma)
+      const semi = meta.indexOf(";")
+      const mimeType = semi >= 0 ? meta.slice(0, semi) : meta
+      if (!ALLOWED_IMAGE_TYPES.includes(mimeType)) {
+        attachError.value = "只支持 PNG、JPEG、WebP 图片"
+        continue
+      }
+      if (attachments.value.length >= MAX_IMAGES) {
+        attachError.value = "一次最多发送 " + MAX_IMAGES + " 张图片"
+        break
+      }
+      attachments.value.push({
+        id: uid(),
+        name: file.name || "图片",
+        mimeType,
+        size: file.size,
+        dataUrl,
+        base64: dataUrl.slice(comma + 1),
+      })
+    } catch {
+      attachError.value = "读取图片失败，请重试"
+    }
+  }
+}
+
+function removeAttachment(id: string) {
+  attachments.value = attachments.value.filter((att) => att.id !== id)
+}
+
+function openFilePicker() {
+  if (!canAttach.value) return
+  fileInputEl?.click()
+}
+
+function onFileInputChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = input.files ? Array.from(input.files) : []
+  if (files.length) void addFiles(files)
+  input.value = ""
+}
+
+function onComposerPaste(event: ClipboardEvent) {
+  const items = event.clipboardData ? event.clipboardData.items : null
+  if (!items) return
+  const files: File[] = []
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]
+    if (item.kind === "file" && item.type.indexOf("image/") === 0) {
+      const file = item.getAsFile()
+      if (file) files.push(file)
+    }
+  }
+  if (files.length) {
+    event.preventDefault()
+    void addFiles(files)
+  }
+}
+
+function imagesFromDataTransfer(transfer: DataTransfer | null): File[] {
+  if (!transfer) return []
+  const files: File[] = []
+  const list = transfer.files
+  for (let index = 0; index < list.length; index += 1) {
+    const file = list[index]
+    if (file.type.indexOf("image/") === 0) files.push(file)
+  }
+  return files
+}
+
+function onDragEnter() {
+  dragActive.value = true
+}
+function onDragOver() {
+  dragActive.value = true
+}
+function onDragLeave() {
+  dragActive.value = false
+}
+function onDrop(event: DragEvent) {
+  dragActive.value = false
+  const files = imagesFromDataTransfer(event.dataTransfer)
+  if (files.length) void addFiles(files)
+}
+
+// ---- WebSocket 消息 ----
 function handleSocketMessage(data: any) {
   if (data.type === "started") {
     if (stream.value) stream.value.turn = typeof data.turn === "string" ? data.turn : ""
@@ -264,6 +589,10 @@ function handleSocketMessage(data: any) {
     scheduleStick()
     return
   }
+  if (data.type === "append") {
+    handleAppendResult(data)
+    return
+  }
   if (data.type === "done") {
     finishTurn(data)
     return
@@ -272,7 +601,7 @@ function handleSocketMessage(data: any) {
     failTurn(data)
     return
   }
-  // 其余类型（例如未发起的 append 回执）忽略。
+  // 其余类型忽略。
 }
 
 function handleReasoning(data: any) {
@@ -292,6 +621,48 @@ function handleReasoning(data: any) {
   round.text = replace ? data.text : round.text + data.text
   round.visible = (!replace && round.visible) || data.text.trim().length > 0
   scheduleStick()
+}
+
+// 本轮补充回执：accepted/duplicate 只提示；其余状态把原文放回输入框并给出原因。
+function handleAppendResult(data: any) {
+  const messageId = typeof data.messageId === "string" ? data.messageId : ""
+  const original = messageId ? pendingAppends.get(messageId) ?? "" : ""
+  if (messageId) pendingAppends.delete(messageId)
+  const status = typeof data.status === "string" ? data.status : ""
+  if (status === "accepted") {
+    hint.value = "已并入本轮"
+    return
+  }
+  if (status === "duplicate") {
+    hint.value = "这句已经并进去了"
+    return
+  }
+  let message = ""
+  if (status === "full") message = "本轮补充已满，这句没进去"
+  else if (status === "closed") message = "本轮未接收这条补充，可以重发"
+  else if (status === "rejected") {
+    const reason = typeof data.error === "string" && data.error.trim() ? data.error.trim() : "补充失败"
+    message = reason
+  } else {
+    message = typeof data.error === "string" && data.error ? data.error : "这笔补充没有送达，可以重发"
+  }
+  turnError.value = message
+  // 服务端在未受理时会把原文回传，优先用本地记录，回执 text 兜底。
+  const restore = original || (typeof data.text === "string" ? data.text : "")
+  restoreToComposer(restore)
+}
+
+function restoreToComposer(text: string) {
+  if (!text) return
+  if (!composer.value.trim()) composer.value = text
+  else if (!composer.value.includes(text)) composer.value = text + "\n" + composer.value
+}
+
+function restoreAttachments(images: Attachment[]) {
+  if (!images.length) return
+  const have = new Set(attachments.value.map((att) => att.id))
+  const extra = images.filter((att) => !have.has(att.id))
+  if (extra.length) attachments.value = extra.concat(attachments.value)
 }
 
 function clearTurn() {
@@ -344,10 +715,11 @@ function failTurn(data: any) {
     }
     turnError.value = message + " 这条消息已经写入会话历史，不会退回输入框，请不要重复发送。"
   } else {
-    // 确认真没发出去：撤掉乐观上屏的气泡，把原文放回输入框。
+    // 确认真没发出去：撤掉乐观上屏的气泡，把原文与附件放回输入区。
     messages.value = messages.value.filter((item) => item.key !== pending.clientMessageId)
     if (!composer.value.trim()) composer.value = pending.text
     else if (!composer.value.includes(pending.text)) composer.value = pending.text + "\n" + composer.value
+    restoreAttachments(pending.images)
     turnError.value = message + " 原文已放回输入框。"
   }
   clearTurn()
@@ -551,6 +923,9 @@ async function selectSession(nextId: string) {
   olderError.value = ""
   turnError.value = ""
   hint.value = ""
+  attachError.value = ""
+  attachments.value = []
+  pendingAppends.clear()
   try {
     // POST /api/session/current { id } 会校验会话存在且未删除，并把它设为服务端当前会话（core/memory.ts currentSession）。
     const result = await post<{ id?: string }>("/api/session/current", { id: nextId })
@@ -578,6 +953,9 @@ async function createSession() {
   olderError.value = ""
   turnError.value = ""
   hint.value = ""
+  attachError.value = ""
+  attachments.value = []
+  pendingAppends.clear()
   try {
     // { create: true } 新建会话并设为当前会话（core/web.ts /api/session/current）。
     const result = await post<{ id?: string }>("/api/session/current", { create: true })
@@ -599,7 +977,8 @@ async function createSession() {
 
 function send() {
   const text = composer.value.trim()
-  if (!text || !canSend.value) return
+  const imgs = attachments.value.slice()
+  if ((!text && !imgs.length) || !canSend.value) return
   const sid = sessionId.value
   const ws = socket
   if (!sid) {
@@ -610,26 +989,78 @@ function send() {
     turnError.value = READY_NOTICE
     return
   }
+  // 发送前按服务端上限再校验一遍，超限就地报错且清空输入。
+  const uploadError = validateAttachments(imgs)
+  if (uploadError) {
+    attachError.value = uploadError
+    return
+  }
+  const images = imgs.map((att) => ({ mimeType: att.mimeType, data: att.base64 }))
   // clientMessageId 必须匹配服务端的 /^web_[A-Za-z0-9_-]{4,40}$/，否则 done 回执对不上。
   const clientMessageId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
-  messages.value.push({ key: clientMessageId, role: "user", text, ts: new Date().toISOString() })
+  messages.value.push({
+    key: clientMessageId,
+    role: "user",
+    text,
+    ts: new Date().toISOString(),
+    ...(imgs.length ? { images: imgs.map((att) => att.dataUrl) } : {}),
+  })
   composer.value = ""
+  attachments.value = []
+  attachError.value = ""
   turnError.value = ""
   hint.value = ""
-  pendingSend.value = { clientMessageId, text, sessionId: sid }
+  pendingSend.value = { clientMessageId, text, sessionId: sid, images: imgs }
   stream.value = { sessionId: sid, turn: "", text: "", rounds: [], clientMessageId }
   nearBottom.value = true
   try {
-    ws.send(JSON.stringify({ session: sid, expectedSession: sid, clientMessageId, text }))
+    const payload: { session: string; expectedSession: string; clientMessageId: string; text: string; images?: { mimeType: string; data: string }[] } = {
+      session: sid,
+      expectedSession: sid,
+      clientMessageId,
+      text,
+    }
+    if (images.length) payload.images = images
+    ws.send(JSON.stringify(payload))
   } catch (caught: any) {
     messages.value = messages.value.filter((item) => item.key !== clientMessageId)
     composer.value = text
+    restoreAttachments(imgs)
     pendingSend.value = null
     stream.value = null
     turnError.value = "发送失败：" + errorText(caught, "连接异常") + " 原文已放回输入框。"
     return
   }
   scheduleStick()
+}
+
+// 本轮进行中把补充并进当前回合：{ append: true, turn, text, messageId }（core/web.ts）。
+function sendAppend() {
+  const text = composer.value.trim()
+  if (!text || !canAppend.value) return
+  const ws = socket
+  const turn = stream.value ? stream.value.turn : ""
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    turnError.value = READY_NOTICE
+    return
+  }
+  if (!turn) {
+    turnError.value = "本轮还没有开始，请稍候再补充。"
+    return
+  }
+  const messageId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+  pendingAppends.set(messageId, text)
+  composer.value = ""
+  turnError.value = ""
+  hint.value = "正在补充本轮…"
+  try {
+    ws.send(JSON.stringify({ append: true, turn, text, messageId }))
+  } catch (caught: any) {
+    pendingAppends.delete(messageId)
+    composer.value = text
+    turnError.value = "补充失败：" + errorText(caught, "连接异常") + " 原文已放回输入框。"
+    return
+  }
 }
 
 function requestStop() {
@@ -640,11 +1071,17 @@ function requestStop() {
 function onComposerKeydown(event: KeyboardEvent) {
   if (event.key !== "Enter" || event.shiftKey) return
   if (event.isComposing || event.keyCode === 229) return
-  event.preventDefault()
+  if (appendMode.value) {
+    event.preventDefault()
+    if (canAppend.value) sendAppend()
+    return
+  }
   if (busy.value) {
+    event.preventDefault()
     hint.value = "上一轮回复还在进行中，请稍候。"
     return
   }
+  event.preventDefault()
   if (canSend.value) send()
 }
 
@@ -677,6 +1114,8 @@ onUnmounted(() => {
     cancelAnimationFrame(rafId)
     rafId = 0
   }
+  attachments.value = []
+  pendingAppends.clear()
   const ws = socket
   socket = null
   if (ws) {
@@ -767,12 +1206,42 @@ onUnmounted(() => {
                 ? 'rounded-2xl rounded-br-sm bg-primary text-primary-foreground'
                 : 'rounded-2xl rounded-bl-sm border border-border bg-card text-card-foreground'"
             >
-              <div class="whitespace-pre-wrap break-words">
+              <div class="flex min-w-0 flex-col gap-1.5">
                 <template v-for="(part, partIndex) in messageParts(message.text)" :key="partIndex">
-                  <img v-if="part.kind === 'img'" :src="mediaUrl(part.value)" alt="图片" loading="lazy" class="my-1 block max-h-72 max-w-full rounded-lg border border-border object-contain" />
-                  <audio v-else-if="part.kind === 'voice'" :src="mediaUrl(part.value)" controls preload="none" class="my-1 block w-full min-w-0" />
-                  <span v-else>{{ part.value }}</span>
+                  <template v-if="part.kind === 'img'">
+                    <img
+                      v-if="!isMediaFailed(part.value)"
+                      :src="mediaUrl(part.value)"
+                      alt="图片"
+                      loading="lazy"
+                      class="my-1 block max-h-72 max-w-full rounded-lg border border-border object-contain"
+                      @error="markMediaFailed(part.value)"
+                    />
+                    <div v-else class="my-1 flex max-w-full items-center gap-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-normal text-muted-foreground">
+                      <Icon name="alert" class="size-4" />
+                      <span class="min-w-0 break-all">{{ part.value }}</span>
+                    </div>
+                  </template>
+                  <template v-else-if="part.kind === 'voice'">
+                    <audio
+                      v-if="!isMediaFailed(part.value)"
+                      :src="mediaUrl(part.value)"
+                      controls
+                      preload="none"
+                      class="my-1 block w-full min-w-0"
+                      @error="markMediaFailed(part.value)"
+                    />
+                    <div v-else class="my-1 flex max-w-full items-center gap-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-normal text-muted-foreground">
+                      <Icon name="alert" class="size-4" />
+                      <span class="min-w-0 break-all">{{ part.value }}</span>
+                    </div>
+                  </template>
+                  <div v-else-if="message.role === 'assistant'" class="markdown min-w-0 break-words" v-html="renderMarkdown(part.value)"></div>
+                  <div v-else class="min-w-0 whitespace-pre-wrap break-words">{{ part.value }}</div>
                 </template>
+                <div v-if="message.images && message.images.length" class="mt-1 flex flex-wrap gap-1.5">
+                  <img v-for="(src, imageIndex) in message.images" :key="imageIndex" :src="src" alt="图片" class="size-20 rounded-md border border-border object-cover" />
+                </div>
               </div>
             </div>
             <span v-if="formatTime(message.ts)" class="mt-1 px-1 text-[11px] leading-none tabular-nums text-muted-foreground">{{ formatTime(message.ts) }}</span>
@@ -784,11 +1253,37 @@ onUnmounted(() => {
               <div class="mt-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">{{ streamReasoning }}</div>
             </details>
             <div class="min-w-0 max-w-[85%] rounded-2xl rounded-bl-sm border border-border bg-card px-4 py-2.5 text-sm leading-relaxed text-card-foreground lg:max-w-[75%]">
-              <div v-if="streamText" class="whitespace-pre-wrap break-words">
+              <div v-if="streamText" class="flex min-w-0 flex-col gap-1.5">
                 <template v-for="(part, partIndex) in messageParts(streamText)" :key="partIndex">
-                  <img v-if="part.kind === 'img'" :src="mediaUrl(part.value)" alt="图片" loading="lazy" class="my-1 block max-h-72 max-w-full rounded-lg border border-border object-contain" />
-                  <audio v-else-if="part.kind === 'voice'" :src="mediaUrl(part.value)" controls preload="none" class="my-1 block w-full min-w-0" />
-                  <span v-else>{{ part.value }}</span>
+                  <template v-if="part.kind === 'img'">
+                    <img
+                      v-if="!isMediaFailed(part.value)"
+                      :src="mediaUrl(part.value)"
+                      alt="图片"
+                      loading="lazy"
+                      class="my-1 block max-h-72 max-w-full rounded-lg border border-border object-contain"
+                      @error="markMediaFailed(part.value)"
+                    />
+                    <div v-else class="my-1 flex max-w-full items-center gap-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-normal text-muted-foreground">
+                      <Icon name="alert" class="size-4" />
+                      <span class="min-w-0 break-all">{{ part.value }}</span>
+                    </div>
+                  </template>
+                  <template v-else-if="part.kind === 'voice'">
+                    <audio
+                      v-if="!isMediaFailed(part.value)"
+                      :src="mediaUrl(part.value)"
+                      controls
+                      preload="none"
+                      class="my-1 block w-full min-w-0"
+                      @error="markMediaFailed(part.value)"
+                    />
+                    <div v-else class="my-1 flex max-w-full items-center gap-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-normal text-muted-foreground">
+                      <Icon name="alert" class="size-4" />
+                      <span class="min-w-0 break-all">{{ part.value }}</span>
+                    </div>
+                  </template>
+                  <div v-else class="markdown min-w-0 break-words" v-html="renderMarkdown(part.value)"></div>
                 </template>
               </div>
               <p v-else class="animate-pulse text-xs text-muted-foreground">正在思考…</p>
@@ -827,7 +1322,35 @@ onUnmounted(() => {
       <div class="shrink-0 border-t border-border bg-card px-4 py-3 sm:px-5">
         <p v-if="turnError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ turnError }}</p>
         <p v-if="hint" role="status" class="mb-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground break-all">{{ hint }}</p>
-        <div @keydown="onComposerKeydown">
+        <p v-if="attachError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ attachError }}</p>
+
+        <div v-if="attachments.length" class="mb-2 flex flex-wrap gap-2">
+          <div v-for="att in attachments" :key="att.id" class="relative size-16 overflow-hidden rounded-lg border border-border bg-muted">
+            <img :src="att.dataUrl" :alt="att.name" class="size-full object-cover" />
+            <button
+              type="button"
+              class="absolute right-0.5 top-0.5 grid size-5 place-items-center rounded-full bg-destructive text-destructive-foreground transition-opacity hover:opacity-90"
+              :aria-label="'移除图片 ' + att.name"
+              @click="removeAttachment(att.id)"
+            >
+              <Icon name="plus" class="size-3 rotate-45" />
+            </button>
+            <span class="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-foreground/70 px-1 text-[10px] leading-4 text-background">{{ att.name }}</span>
+          </div>
+        </div>
+
+        <input :ref="setFileInput" type="file" class="hidden" accept="image/png,image/jpeg,image/webp" multiple @change="onFileInputChange" />
+
+        <div
+          class="rounded-lg transition-shadow"
+          :class="dragActive ? 'ring-2 ring-ring ring-offset-2 ring-offset-card' : ''"
+          @keydown="onComposerKeydown"
+          @paste="onComposerPaste"
+          @dragenter.prevent="onDragEnter"
+          @dragover.prevent="onDragOver"
+          @dragleave.prevent="onDragLeave"
+          @drop.prevent="onDrop"
+        >
           <Textarea
             v-model="composer"
             :rows="3"
@@ -839,11 +1362,14 @@ onUnmounted(() => {
           <div class="flex min-w-0 items-center gap-2 text-[11px] leading-normal text-muted-foreground">
             <i :class="connectionDotClass" class="size-1.5 shrink-0 rounded-full" aria-hidden="true" />
             <span class="min-w-0 truncate">{{ connectionLabel }}</span>
-            <span class="hidden shrink-0 sm:inline">· Enter 发送，Shift+Enter 换行</span>
+            <span class="hidden shrink-0 sm:inline">{{ enterHint }}</span>
           </div>
           <div class="flex shrink-0 items-center gap-2">
-            <Button size="sm" :disabled="!canSend" @click="send">
-              <Icon name="chevron-down" class="-rotate-90" />发送
+            <Button variant="outline" size="sm" :disabled="!canAttach" @click="openFilePicker">
+              <Icon name="plus" />图片
+            </Button>
+            <Button size="sm" :disabled="appendMode ? !canAppend : !canSend" @click="appendMode ? sendAppend() : send()">
+              <Icon name="chevron-down" class="-rotate-90" />{{ appendMode ? "补充本轮" : "发送" }}
             </Button>
             <Button v-if="busy" variant="destructive" size="sm" @click="requestStop">停止</Button>
           </div>

@@ -48,6 +48,8 @@ WhaleLife 是本地运行的 AI 伙伴框架。你可以在 QQ 和网页里与�
 2. 在项目目录打开终端，执行 `npm ci`。
 3. 首次安装时创建 `config` 文件夹，将 `config.example.json` 复制为 `config/config.json`。升级已有安装时保留原配置。
 4. 执行 `npm start`；Windows 也可双击 `start.bat`。打开 [本地控制台](http://127.0.0.1:9270)。
+
+> 只改控制台前端时才需要 `frontend/`：在该目录用 `pnpm install` 与 `pnpm build`，产物写入 `core/ui/console.js`、`core/ui/style.css` 与 `core/ui/theme-init.js`。运行 WhaleLife 本身不需要 pnpm，也不需要在启动时构建前端。
 5. 添加模型、选择人格，开始第一段对话。终端中按 `Ctrl+C` 退出。
 
 首次启动会初始化记忆目录和缺失的默认人格文件。局域网访问、模型设置和日常操作见[使用指南](architecture/USAGE.md)。

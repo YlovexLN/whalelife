@@ -7,6 +7,7 @@ tests
 architecture
 examples
 tools
+frontend
 pr-assets
 docs
 data
