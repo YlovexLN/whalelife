@@ -7,6 +7,7 @@ import ModelsView from '@/views/ModelsView.vue'
 import BindingsView from '@/views/BindingsView.vue'
 import PersonasView from '@/views/PersonasView.vue'
 import MemoryView from '@/views/MemoryView.vue'
+import ChatView from '@/views/ChatView.vue'
 import PluginsView from '@/views/PluginsView.vue'
 import LogsView from '@/views/LogsView.vue'
 import PlaceholderView from '@/views/PlaceholderView.vue'
@@ -44,6 +45,7 @@ onUnmounted(() => stopRouter())
         <BindingsView v-else-if="route.id === 'bindings'" />
         <PersonasView v-else-if="route.id === 'personas'" />
         <MemoryView v-else-if="route.id === 'memory'" />
+        <ChatView v-else-if="route.id === 'chat'" />
         <PluginsView v-else-if="route.id === 'plugins'" :status="status" @refresh="emit('refresh')" />
         <LogsView v-else-if="route.id === 'logs'" />
         <PlaceholderView v-else :title="route.label" :description="route.description" />

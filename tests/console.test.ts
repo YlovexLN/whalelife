@@ -22,10 +22,13 @@ test("plugin management opens the store drawer and public catalog links still wo
   const shell = await fetch(base);
   assert.equal(shell.status, 200);
   const shellHTML = await shell.text();
-  assert.match(shellHTML, /<dialog\b[^>]*\bid="store-drawer"/);
-  const sidebar = shellHTML.match(/<aside\b[^>]*\bid="sidebar"[^>]*>[\s\S]*?<\/aside>/)?.[0];
-  assert.ok(sidebar);
-  assert.doesNotMatch(sidebar, /href="#market"/);
+  // 新控制台入口：静态 shell 只挂载 Vue 应用，侧边栏由客户端渲染。
+  assert.match(shellHTML, /<script\b[^>]*\bsrc="\/ui\/console\.js"/);
+  assert.match(shellHTML, /<link\b[^>]*\bhref="\/ui\/style\.css"/);
+  assert.match(shellHTML, /<div id="app"><\/div>/);
+  // 侧边栏不再提供插件市场的直达链接（商店仍从插件管理页打开）。
+  const bundle = await (await fetch(base + "/ui/console.js")).text();
+  assert.doesNotMatch(bundle, /#market/);
   const store = await fetch(base + "/ui/plugin-store.js");
   assert.equal(store.status, 200);
   assert.match(store.headers.get("content-type") || "", /javascript/);

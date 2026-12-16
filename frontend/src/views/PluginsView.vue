@@ -18,7 +18,10 @@ const emit = defineEmits<{ (event: "refresh"): void }>()
 const pending = ref<string>("")
 const failure = ref<string>("")
 
-const plugins = computed<any[]>(() => (Array.isArray(props.status?.plugins) ? props.status.plugins : []))
+// builtin 为核心服务（models/personas/web…），不提供启停，也不与用户插件混排。
+const allPlugins = computed<any[]>(() => (Array.isArray(props.status?.plugins) ? props.status.plugins : []))
+const plugins = computed<any[]>(() => allPlugins.value.filter((plugin) => !plugin?.builtin))
+const builtins = computed<any[]>(() => allPlugins.value.filter((plugin) => plugin?.builtin))
 const pages = computed<any[]>(() => (Array.isArray(props.status?.pluginPages) ? props.status.pluginPages : []))
 
 // 与主干 runtime.ts 的状态枚举保持一致：loading / active / stopped / failed / blocked。
@@ -160,6 +163,22 @@ async function act(plugin: any, action: "start" | "stop" | "reload") {
             <Badge v-if="page.navigation" variant="outline">导航</Badge>
           </li>
         </ul>
+      </CardContent>
+    </Card>
+  </section>
+
+  <section v-if="builtins.length" class="mt-6">
+    <Card>
+      <CardHeader>
+        <CardTitle>内置核心服务</CardTitle>
+        <CardDescription>由主干提供、不可停用，仅作状态展示。</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <div class="flex flex-wrap gap-2">
+          <Badge v-for="service in builtins" :key="service.id" :variant="service.status === 'active' ? 'secondary' : 'outline'">
+            {{ service.name || service.id }}
+          </Badge>
+        </div>
       </CardContent>
     </Card>
   </section>

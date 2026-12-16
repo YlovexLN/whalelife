@@ -156,6 +156,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
   }
   const register = (method: string, path: string, handler: any) => routes.register("", lifetime.signal, method, path, handler);
   const assets = new Set([
+    "console.js",
     "style.css",
     "theme-init.js",
     "styles.css",

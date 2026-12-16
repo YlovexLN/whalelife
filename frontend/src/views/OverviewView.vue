@@ -31,19 +31,44 @@ function formatBytes(bytes: unknown) {
 }
 
 const models = computed<any[]>(() => (Array.isArray(props.status?.models) ? props.status.models : []))
-const plugins = computed<any[]>(() => (Array.isArray(props.status?.plugins) ? props.status.plugins : []))
+// /api/status 的 plugins 含内置核心服务（builtin:true），统计与列表只算用户插件。
+const plugins = computed<any[]>(() => (Array.isArray(props.status?.plugins) ? props.status.plugins.filter((plugin: any) => !plugin?.builtin) : []))
 const pages = computed<any[]>(() => (Array.isArray(props.status?.pluginPages) ? props.status.pluginPages : []))
 
 const personaName = computed(() => props.status?.personaName || props.status?.persona || "—")
-const permission = computed(() => props.status?.permission || "—")
-const clock = computed(() => props.status?.clock || "—")
+// 主干 permission 只有 off/ask/full 三档（core/permission.ts），显示中文。
+const permission = computed(() => {
+  const value = String(props.status?.permission ?? "")
+  if (value === "full") return "完全允许"
+  if (value === "ask") return "每次确认"
+  if (value === "off") return "已关闭"
+  return value || "—"
+})
+
+// 记忆更新时间是 ISO 字符串，按浏览器本地时区格式化，避免直接显示 UTC 原文。
+function formatTime(value: unknown) {
+  if (!value) return "—"
+  const text = String(value)
+  const date = new Date(text)
+  if (Number.isNaN(date.getTime())) return text
+  const pad = (input: number) => String(input).padStart(2, "0")
+  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " +
+    pad(date.getHours()) + ":" + pad(date.getMinutes())
+}
+// 主干 /api/status 的 clock 是对象 { timezone, local, ... }，老版本可能是字符串，两者都兼容。
+const clock = computed(() => {
+  const value = props.status?.clock
+  if (!value) return "—"
+  if (typeof value === "string") return value
+  return value.local || "—"
+})
 
 const rows = computed(() => [
   { label: "核心状态", value: props.status?.core === "running" ? "运行中" : "未连接" },
   { label: "本地时钟", value: clock.value },
   { label: "当前人格", value: personaName.value },
   { label: "使用权限", value: permission.value },
-  { label: "记忆更新时间", value: props.status?.memory?.updatedAt || "—" },
+  { label: "记忆更新时间", value: formatTime(props.status?.memory?.updatedAt) },
 ])
 
 // 插件状态一律显示中文，未知状态不猜测含义。
