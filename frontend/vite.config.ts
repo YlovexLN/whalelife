@@ -18,7 +18,8 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: 'dist',
+    outDir: '../core/ui',
+    emptyOutDir: false,
     target: 'es2022',
     cssCodeSplit: false,
     assetsInlineLimit: 4096,
