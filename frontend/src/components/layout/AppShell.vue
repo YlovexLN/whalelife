@@ -1,0 +1,43 @@
+<script setup vapor lang="ts">
+import { onMounted, onUnmounted, ref } from 'vue'
+import AppSidebar from './AppSidebar.vue'
+import AppTopbar from './AppTopbar.vue'
+import OverviewView from '@/views/OverviewView.vue'
+import ModelsView from '@/views/ModelsView.vue'
+import PlaceholderView from '@/views/PlaceholderView.vue'
+import { route, startRouter } from '@/lib/router'
+
+const props = withDefaults(defineProps<{ status?: any; degraded?: string }>(), {
+  status: null,
+  degraded: "",
+})
+const emit = defineEmits<{ (event: "refresh"): void }>()
+
+// 规范 5.1：移动端侧边栏转为抽屉，由 topbar 的汉堡按钮控制。
+const sidebarOpen = ref(false)
+let stopRouter = () => {}
+
+onMounted(() => {
+  stopRouter = startRouter()
+})
+onUnmounted(() => stopRouter())
+</script>
+
+<template>
+  <div class="min-h-dvh lg:pl-[232px]">
+    <AppSidebar :open="sidebarOpen" :status="status" @close="sidebarOpen = false" />
+    <div class="flex min-h-dvh flex-col">
+      <AppTopbar
+        :status="status"
+        :degraded="degraded"
+        @toggle-sidebar="sidebarOpen = !sidebarOpen"
+        @refresh="emit('refresh')"
+      />
+      <main id="content" tabindex="-1" class="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6 xl:p-8">
+        <OverviewView v-if="route.id === 'overview'" :status="status" @refresh="emit('refresh')" />
+        <ModelsView v-else-if="route.id === 'models'" :status="status" />
+        <PlaceholderView v-else :title="route.label" :description="route.description" />
+      </main>
+    </div>
+  </div>
+</template>
