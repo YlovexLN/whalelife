@@ -64,6 +64,8 @@ export function isPluginPageHash(raw: string) {
 function parseHash(hash: string): RouteId {
   const raw = hash.replace(/^#\/?/, '').split('?')[0]
   if (isPluginPageHash(raw)) return "plugin-page"
+  // 主干把已登录的 /market/ 重定向到 #market，这里继续落到插件商店，避免旧链接失效。
+  if (raw === "market" || raw.startsWith("market/")) return "store"
   const direct = allItems.find((item) => item.id === raw)
   return direct ? direct.id : "overview"
 }
