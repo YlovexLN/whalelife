@@ -33,12 +33,21 @@ const sampleStatus = {
   permission: "允许工具调用",
   memory: { files: 42, bytes: 18874368, updatedAt: "2026-12-17 00:58" },
   plugins: [
-    { id: "magpie", name: "Magpie 网关", state: "running" },
-    { id: "qqbot", name: "QQ 接入", state: "running" },
-    { id: "surf", name: "网上冲浪", state: "stopped" },
+    { id: "magpie", name: "Magpie 网关", version: "0.4.2", status: "active", enabled: true, description: "把 Magpie 的模型目录、网页搜索和 MCP 工具接入 WhaleLife。" },
+    { id: "qqbot", name: "QQ 接入", version: "0.6.10", status: "active", enabled: true, description: "通过官方 QQ 机器人接入群聊与私聊消息。" },
+    { id: "surf", name: "网上冲浪", version: "0.1.2", status: "stopped", enabled: false, description: "网页浏览与搜索能力。" },
+    { id: "core-demo", name: "核心示例", version: "0.0.1", status: "blocked", enabled: true, builtin: false, description: "演示被阻止状态。", error: "缺少依赖的父插件：games" },
   ],
   pluginPages: [{ path: "/plugins/magpie/settings", title: "Magpie 设置" }],
 }
+
+const sampleLogs = [
+  "2026-12-17 01:02:11 INFO 核心已启动",
+  "2026-12-17 01:02:12 INFO 插件 magpie 已加载",
+  "2026-12-17 01:02:12 INFO 插件 qqbot 已加载",
+  "2026-12-17 01:03:40 WARN 插件 surf 已停止",
+  "2026-12-17 01:04:02 INFO 模型连接已刷新",
+]
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? "/", "http://127.0.0.1")
@@ -46,6 +55,16 @@ const server = createServer(async (request, response) => {
     const body = JSON.stringify(sampleStatus)
     response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
     response.end(body)
+    return
+  }
+  if (url.pathname === "/api/logs") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify(sampleLogs))
+    return
+  }
+  if (url.pathname === "/api/plugin") {
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+    response.end(JSON.stringify({ ok: true }))
     return
   }
   if (url.pathname.startsWith("/api/")) {

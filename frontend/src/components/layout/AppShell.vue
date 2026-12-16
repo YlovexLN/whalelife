@@ -4,6 +4,8 @@ import AppSidebar from './AppSidebar.vue'
 import AppTopbar from './AppTopbar.vue'
 import OverviewView from '@/views/OverviewView.vue'
 import ModelsView from '@/views/ModelsView.vue'
+import PluginsView from '@/views/PluginsView.vue'
+import LogsView from '@/views/LogsView.vue'
 import PlaceholderView from '@/views/PlaceholderView.vue'
 import { route, startRouter } from '@/lib/router'
 
@@ -36,6 +38,8 @@ onUnmounted(() => stopRouter())
       <main id="content" tabindex="-1" class="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6 xl:p-8">
         <OverviewView v-if="route.id === 'overview'" :status="status" @refresh="emit('refresh')" />
         <ModelsView v-else-if="route.id === 'models'" :status="status" />
+        <PluginsView v-else-if="route.id === 'plugins'" :status="status" @refresh="emit('refresh')" />
+        <LogsView v-else-if="route.id === 'logs'" />
         <PlaceholderView v-else :title="route.label" :description="route.description" />
       </main>
     </div>
