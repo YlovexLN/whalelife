@@ -969,5 +969,41 @@ onMounted(async () => {
         </p>
       </CardContent>
     </Card>
+
   </section>
+
+  <Card class="mt-6">
+    <CardContent class="flex flex-col gap-2 py-4 text-xs leading-relaxed text-muted-foreground">
+      <p class="font-medium text-foreground">社区插件收录与版本复审</p>
+      <p>
+        开发者可向主仓库提交社区插件收录申请、已收录插件的新版本复审，或单独提交插件图标审核。
+      </p>
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs">
+        <a
+          href="https://github.com/iinukami/whalelife/issues/new?template=submit-plugin.yml"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="font-medium text-primary underline-offset-4 hover:underline"
+        >填写收录申请</a>
+        <a
+          href="https://github.com/iinukami/whalelife/issues/new?template=review-plugin-update.yml"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="font-medium text-primary underline-offset-4 hover:underline"
+        >提交新版复审</a>
+        <a
+          href="https://github.com/iinukami/whalelife/issues/new?template=review-plugin-icon.yml"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="font-medium text-primary underline-offset-4 hover:underline"
+        >单独提交图标审核</a>
+        <a
+          href="https://github.com/iinukami/whalelife/blob/main/market/community-packages.md#作者打包"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+        >打包命令与格式说明</a>
+      </div>
+    </CardContent>
+  </Card>
 </template>

@@ -98,6 +98,11 @@ function modelsFor(type: string, selectedId?: string) {
 }
 
 const selectedPersonaInfo = computed(() => personas.value.find((p) => p.id === activePersona.value) ?? null)
+const clockText = computed(() => {
+  const clock = props.status?.clock
+  if (!clock?.local) return '刷新后查看'
+  return clock.weekday ? `${clock.local} ${clock.weekday}` : String(clock.local)
+})
 const activePersonaRoutingText = computed(() => {
   const persona = selectedPersonaInfo.value
   if (!persona) return '未选择当前人格。'
@@ -323,6 +328,9 @@ onMounted(loadAll)
             </option>
           </Select>
           <p class="text-xs leading-relaxed text-muted-foreground">{{ activePersonaRoutingText }}</p>
+          <p class="border-t border-border pt-2.5 text-[11px] tabular-nums text-muted-foreground">
+            主干当前时间（读取时）：{{ clockText }}
+          </p>
         </CardContent>
       </Card>
 

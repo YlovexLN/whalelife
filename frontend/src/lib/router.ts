@@ -69,6 +69,8 @@ function parseHash(hash: string): RouteId {
   if (isPluginPageHash(raw)) return "plugin-page"
   // 主干把已登录的 /market/ 重定向到商店路由，这里继续落到插件商店，避免旧链接失效。
   if (raw === "market" || raw.startsWith(MARKET_PREFIX)) return "store"
+  // 兼容旧控制台的系统设置书签 #settings。
+  if (raw === "settings") return "system"
   const direct = allItems.find((item) => item.id === raw)
   return direct ? direct.id : "overview"
 }

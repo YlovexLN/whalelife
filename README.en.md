@@ -45,6 +45,8 @@ The interface and most detailed documentation are currently in Chinese. The menu
 
    On Windows, you can also double-click `start.bat`. Open the [local console](http://127.0.0.1:9270). Keep the terminal open while WhaleLife runs; press `Ctrl+C` to stop it.
 
+   > `frontend/` is only needed when editing the console UI: run `pnpm install` and `pnpm build` in `frontend/` to emit `core/ui/console.js`, `core/ui/style.css`, and `core/ui/theme-init.js`. Running WhaleLife itself does not require pnpm or a startup frontend build.
+
 4. Open **模型服务** (model services) and add your connection and chat model. In **使用配置** (active configuration), select the model and persona. Open **对话** (chat) to begin.
 
 The default persona is **鲸鲸** (Jingjing). Use **人格配置** (persona settings) to edit it or create your own. Memory folders are created on first startup. Plugin requirements vary; check each plugin's documentation for supported systems and dependencies.
