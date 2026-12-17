@@ -32,6 +32,17 @@ test("plugin management opens the store drawer and public catalog links still wo
   const store = await fetch(base + "/ui/plugin-store.js");
   assert.equal(store.status, 200);
   assert.match(store.headers.get("content-type") || "", /javascript/);
+  for (const [asset, mime] of [["plugin-base.css", "text/css"], ["plugin-theme.js", "text/javascript"]]) {
+    const published = await fetch(base + "/ui/" + asset);
+    assert.equal(published.status, 200, asset);
+    assert.match(published.headers.get("content-type") || "", new RegExp(mime), asset);
+  }
+  const pluginBase = await (await fetch(base + "/ui/plugin-base.css")).text();
+  assert.match(pluginBase, /--wl-primary/);
+  assert.match(pluginBase, /@media\s*\(max-width:\s*640px\)/);
+  const pluginTheme = await (await fetch(base + "/ui/plugin-theme.js")).text();
+  assert.match(pluginTheme, /whalelife:theme/);
+  assert.match(bundle, /whalelife:theme/);
   const market = new URL("/market/", base);
   const page = await fetch(market);
   assert.equal(page.status, 200);

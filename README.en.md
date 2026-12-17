@@ -126,6 +126,7 @@ Plugins are maintained in separate repositories and installed separately. Platfo
 | [Memory](architecture/MEMORY.md) | Conversation history, optional diaries, context limits, and usage estimates. |
 | [Project status and architecture](architecture/STATUS.md) | Implemented capabilities and current limitations. |
 | [Plugin contract](architecture/PLUGINS.md) | Public interfaces and compatibility requirements. |
+| [Plugin UI guide](architecture/PLUGIN-UI-SPEC.md) | Two plugin page tracks: lightweight base kit for small plugins and responsive baseline for custom UIs. |
 | [Community plugin submissions](market/community-packages.md) | Packaging, review, and store inclusion. |
 
 These detailed guides are currently in Chinese. For plugin development, start with the [plugin development rules](plugins/AGENTS.md) and public contract. For core contributions, read the [repository rules](AGENTS.md) and discuss the scope in an [issue](https://github.com/iinukami/whalelife/issues) before starting a substantial change.

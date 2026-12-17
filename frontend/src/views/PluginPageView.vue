@@ -11,6 +11,7 @@ import Card from '@/components/ui/Card.vue'
 import CardContent from '@/components/ui/CardContent.vue'
 import Icon from '@/components/ui/Icon.vue'
 import { api } from '@/lib/api'
+import { themeMode } from '@/lib/theme'
 
 // 契约来源（均按源码核实）：
 // - core/plugin-web.ts：页面路径必须位于 /plugins/<owner>/ 下，不能包含 ?、#、%、反斜杠或空白，
@@ -46,8 +47,44 @@ const statusError = ref("")
 const frameState = ref<FrameState>("loading")
 const frameError = ref("")
 const reloadKey = ref(0)
+let frameEl: HTMLIFrameElement | null = null
 let statusSeq = 0
 let loadTimer: ReturnType<typeof setTimeout> | undefined
+
+function setFrameEl(value: unknown) {
+  frameEl = value instanceof HTMLIFrameElement ? value : null
+}
+
+// 宿主主题同步协议：iframe 加载完成与主题变化时发送当前模式；插件可请求补发。
+function currentDark() {
+  if (themeMode.value === 'dark') return true
+  if (themeMode.value === 'light') return false
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+function postThemeToFrame() {
+  const target = frameEl?.contentWindow
+  if (!target) return
+  try {
+    target.postMessage({ type: 'whalelife:theme', mode: themeMode.value, dark: currentDark() }, window.location.origin)
+  } catch {
+    // iframe 尚未导航或已销毁时忽略。
+  }
+}
+
+function onPluginPageMessage(event: MessageEvent) {
+  if (event.origin !== window.location.origin) return
+  if (!frameEl?.contentWindow || event.source !== frameEl.contentWindow) return
+  const data = event.data
+  if (data && typeof data === 'object' && (data as { type?: unknown }).type === 'whalelife:theme-request') {
+    postThemeToFrame()
+  }
+}
+
+const systemThemeMedia = typeof window === 'undefined' ? null : window.matchMedia('(prefers-color-scheme: dark)')
+function onSystemThemeChange() {
+  postThemeToFrame()
+}
 
 function decodeHashValue(value: string) {
   try {
@@ -157,6 +194,7 @@ function onFrameLoad() {
   clearLoadTimer()
   frameError.value = ""
   frameState.value = "ready"
+  postThemeToFrame()
 }
 
 function onFrameError() {
@@ -213,9 +251,13 @@ function syncHash() {
 }
 
 watch(frameKey, beginFrame, { immediate: true })
+watch(themeMode, () => postThemeToFrame())
 
 onMounted(() => {
   window.addEventListener("hashchange", syncHash)
+  window.addEventListener("message", onPluginPageMessage)
+  if (systemThemeMedia?.addEventListener) systemThemeMedia.addEventListener('change', onSystemThemeChange)
+  else if (systemThemeMedia?.addListener) systemThemeMedia.addListener(onSystemThemeChange)
   loadStatus()
 })
 
@@ -223,6 +265,9 @@ onUnmounted(() => {
   statusSeq += 1
   clearLoadTimer()
   window.removeEventListener("hashchange", syncHash)
+  window.removeEventListener("message", onPluginPageMessage)
+  if (systemThemeMedia?.removeEventListener) systemThemeMedia.removeEventListener('change', onSystemThemeChange)
+  else if (systemThemeMedia?.removeListener) systemThemeMedia.removeListener(onSystemThemeChange)
 })
 </script>
 
@@ -262,6 +307,7 @@ onUnmounted(() => {
     </div>
     <div v-else class="relative min-w-0">
       <iframe
+        :ref="setFrameEl"
         :key="frameKey"
         :src="resolvedPath"
         :title="pageTitle"

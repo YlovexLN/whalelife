@@ -164,6 +164,7 @@ manifest.apiVersion 在 import 之前检查，省略仍按旧1.x兼容；公开C
 - 控制台已有概览、模型服务、使用配置、人格、对话、记忆、插件管理、插件商店、日志和系统设置。插件管理只展示扩展；运行数按实际状态统计，模型数使用有效配置过滤口径。内置核心服务单独展示，不提供启停。
 - 控制台前端正在按[UI 设计规范](UI-SPEC.md)迁移到 `frontend/`（pnpm + Vue 3.6 Vapor + Tailwind v4），构建产物输出到 `core/ui/console.js`、`core/ui/style.css` 与 `core/ui/theme-init.js`；旧 `core/ui/app.js` 等原生模块仍保留，入口由 `core/ui/index.html` 决定。迁移期间两套代码并存，回退只需还原入口。
 - 插件页面可自动出现在设置按钮/导航中，停用后移除；页面容器不是恶意代码沙箱。
+- 插件页面 UI 规范见[插件 UI 规范](PLUGIN-UI-SPEC.md)：小插件可使用宿主公开的 `/ui/plugin-base.css` 与 `/ui/plugin-theme.js` 轻量基座快速获得响应式与明暗适配；自定义 UI 插件保留自己的风格和布局，只需遵守响应式、iframe 容器与主题可读性基线。新控制台会向同源插件 iframe 同步主题变更。
 - HTTP 和 WebSocket 有登录及来源校验，默认本机访问。概览可选择网卡开放局域网访问，并单独设置或移除本机与局域网共用的访问密码。当前会话选择及记忆在服务端；浏览器本地旧ID仅供首次迁移，后续以主干选择为准。
 
 代码：[logger.ts](../core/logger.ts)、[permission.ts](../core/permission.ts)、[web.ts](../core/web.ts)、[console.js](../core/ui/console.js)（由 [frontend/](../frontend/) 构建）、[index.html](../core/ui/index.html)；旧原生模块 [app.js](../core/ui/app.js)、[views.js](../core/ui/views.js)、[memory.js](../core/ui/memory.js)、[extensions.js](../core/ui/extensions.js) 迁移完成前继续保留。

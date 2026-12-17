@@ -179,6 +179,8 @@ ctx.web.api('/plugins/example/config', async (req, res, { signal }) => {
 
 handler使用Node的`(req,res,{signal})`，不是框架请求上下文。插件负责请求大小、参数校验、响应类型、转义用户内容和密钥展示；不要另开无鉴权管理端口。iframe是页面容器，不能当作不可信插件的隔离沙箱。
 
+插件页面的响应式布局、iframe 容器适配、浅色/深色主题与宿主公开的轻量基座见[插件 UI 规范](PLUGIN-UI-SPEC.md)。小插件可直接引入宿主公开的 `/ui/plugin-base.css` 与 `/ui/plugin-theme.js`；需要专属 UI 的插件保留自己的视觉风格和布局，但必须满足该规范的响应式与集成必选条目。新控制台会向同源插件 iframe 发送主题变更消息；这些资源与消息都是可选增强，旧宿主没有时插件页仍应保持基本可用。
+
 处理器在插件进程内收到真实 Node 请求/响应流。主干先鉴权，再经仅监听本机、带内部随机认证的转发通道传送；内部认证头不交给页面处理器或浏览器。保留方法、URL、正文流、状态码、普通头和 trailers；浏览器断开及停用会取消请求。req.socket 是本机转发连接，不能作为用户身份依据。
 
 完整可运行示例：`examples/plugins/contract-check/`，不会自动装进正式plugins目录。

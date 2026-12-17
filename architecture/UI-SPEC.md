@@ -15,7 +15,8 @@
    - **业务视图、列表、卡片、状态面板、纯 HTML 展示组件**：使用 `<script setup vapor lang="ts">`，最大化减少虚拟 DOM 开销。
    - **`shadcn-vue` 复杂交互原语（`Dialog` / `Select` / `Popover` / `DropdownMenu` / `Tabs` / `Sheet` 等依赖 `reka-ui` 的组件）**：保留标准 `<script setup lang="ts">`（不加 `vapor`），避免破坏 `reka-ui` 依赖的 VNode/Slot 机制。
 3. **插件扩展隔离（iframe 契约）**：
-   - 控制台 `#extension:<path>` 与 `#plugin:<id>` 仍通过 `<iframe class="extension-frame">` 挂载插件页面，主干不强行注入样式到插件 iframe；插件侧可自行复用本规范的 CSS Token。
+   - 控制台 `#extension:<path>` 与 `#plugin:<id>` 仍通过 `<iframe>` 挂载插件页面，主干不强行注入样式到插件 iframe；插件侧可自行复用本规范的 CSS Token，但**不要求插件统一主题色和布局**。
+   - 插件页面的响应式、iframe 容器适配、明暗主题同步及面向小插件的轻量基座见[插件 UI 规范](PLUGIN-UI-SPEC.md)：小插件可使用宿主公开的 `/ui/plugin-base.css` 与 `/ui/plugin-theme.js`，自定义 UI 插件只需遵守其中的必选基线。
 
 ---
 

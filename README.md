@@ -109,7 +109,7 @@ QQ 空间依赖 QQ，B 站依赖网上冲浪。更多作品见[插件目录](mar
 
 **交流 QQ 群：962935021** · [反馈问题](https://github.com/iinukami/whalelife/issues)
 
-欢迎分享使用体验，也欢迎开发插件，让它学会新的本事。开发前请先阅读[主干现状](architecture/STATUS.md)与[插件契约](architecture/PLUGINS.md)。
+欢迎分享使用体验，也欢迎开发插件，让它学会新的本事。开发前请先阅读[主干现状](architecture/STATUS.md)、[插件契约](architecture/PLUGINS.md)与[插件 UI 规范](architecture/PLUGIN-UI-SPEC.md)。
 
 ### 开发社区游戏
 

@@ -159,6 +159,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
     "console.js",
     "style.css",
     "theme-init.js",
+    "plugin-base.css",
+    "plugin-theme.js",
     "styles.css",
     "models.css",
     "app.js",
