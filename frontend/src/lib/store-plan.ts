@@ -64,6 +64,38 @@ export function repositoryConflictIds(
   return ids
 }
 
+export interface UpdateNoticeLike {
+  id: string
+  runtimeId?: string
+  repository?: string | null
+  installedVersion?: string | null
+  source: 'official' | 'community'
+}
+
+/**
+ * 更新通知必须同时满足来源、ID、仓库与已装版本，避免把乙仓库的更新挂到甲仓库的卡片上。
+ * 对应旧控制台 plugin-updates.js 按仓库与版本过滤更新的行为。
+ */
+export function matchingUpdate<T extends UpdateNoticeLike>(
+  notices: readonly T[],
+  source: 'official' | 'community',
+  id: string,
+  runtimeId: string,
+  repository: string,
+  installedVersion: string,
+): T | null {
+  return (
+    notices.find(
+      (item) =>
+        item.id === id &&
+        item.source === source &&
+        (source === 'community' || !item.runtimeId || item.runtimeId === runtimeId) &&
+        sameRepository(repository, item.repository) &&
+        (!item.installedVersion || !installedVersion || item.installedVersion === installedVersion),
+    ) ?? null
+  )
+}
+
 export interface NamedPluginLike { id: string; name?: string }
 
 export interface RemovalBackupLike {

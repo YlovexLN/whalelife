@@ -103,6 +103,20 @@ test("同 ID 异仓库：冲突条目不再单列计划卡，也不提供一键�
   assert.equal(storePlan.repositoryConflictIds([], [other]).size, 0);
 });
 
+test("更新通知必须同仓库、同已装版本，异仓更新不挂到卡片上", () => {
+  const repo = "https://github.com/example/paper";
+  const notice = { id: "paper", runtimeId: "paper", repository: repo, installedVersion: "1.2.0", source: "community" as const };
+  assert.equal(storePlan.matchingUpdate([notice], "community", "paper", "paper", repo, "1.2.0"), notice);
+  // 同 ID 异仓库：乙仓库的更新不能挂到甲仓库的卡片上。
+  assert.equal(storePlan.matchingUpdate([{ ...notice, repository: "https://github.com/other/paper" }], "community", "paper", "paper", repo, "1.2.0"), null);
+  // 已装版本不一致时不挂更新（版本已变化或卡片数据过期）。
+  assert.equal(storePlan.matchingUpdate([notice], "community", "paper", "paper", repo, "1.1.0"), null);
+  // 来源不同的更新互不匹配。
+  assert.equal(storePlan.matchingUpdate([{ ...notice, source: "official" as const }], "community", "paper", "paper", repo, "1.2.0"), null);
+  // 缺少仓库信息时无法证明一致，也不匹配。
+  assert.equal(storePlan.matchingUpdate([{ ...notice, repository: "" }], "community", "paper", "paper", repo, "1.2.0"), null);
+});
+
 test("卸载预览列出备份文件数、备份目录与额外添加的子插件", () => {
   const notes = storePlan.removalBackupNotes({
     directory: ".artifacts/plugin-uninstall-backups/x",

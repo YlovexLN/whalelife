@@ -19,7 +19,7 @@ import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import { api, post } from '@/lib/api'
 import { marketTarget } from '@/lib/router'
-import { communityPlanFor as communityPlanForEntry, removalBackupNotes, repositoryConflictIds } from '@/lib/store-plan'
+import { communityPlanFor as communityPlanForEntry, matchingUpdate, removalBackupNotes, repositoryConflictIds, sameRepository } from '@/lib/store-plan'
 
 const emit = defineEmits<{ (event: 'refresh'): void }>()
 
@@ -326,12 +326,9 @@ const entryNames = computed(() => {
   return names
 })
 
-function updateFor(source: Source, id: string, runtimeId: string) {
-  return (
-    updateList.value.find(
-      (item) => item.id === id && item.source === source && (source === 'community' || !item.runtimeId || item.runtimeId === runtimeId),
-    ) ?? null
-  )
+// 更新通知必须同时满足来源、ID、仓库与已装版本（判定在 lib/store-plan.ts）。
+function updateFor(source: Source, id: string, runtimeId: string, repository: string, installedVersion: string) {
+  return matchingUpdate(updateList.value, source, id, runtimeId, repository, installedVersion)
 }
 
 // recognizedRuntimeIds 由主干核对程序文件归属得出，可证明手动分发的官方发行包。
@@ -381,7 +378,7 @@ function makeRow(source: Source, entry: CatalogEntry | null, plan: Plan | null, 
     planKey: text(plan?.planKey),
     hasPlan: plan !== null,
     iconUrl: source === 'community' ? safeCommunityIconUrl(entry?.icon) : '',
-    update: updateFor(source, id, runtimeId),
+    update: updateFor(source, id, runtimeId, text(entry?.repository) || text(plan?.repository), installedVersion),
     officialBuild: source === 'official' || isOfficialBuild(runtimeId),
   }
 }
@@ -660,6 +657,16 @@ async function beginUpdate(row: Row) {
     }
     if (text(plan.version) && plan.version !== update.latestVersion) {
       error.value = '插件版本已变化，请重新检查更新。'
+      return
+    }
+    // 确认计划必须与卡片、已装版本、仓库一致，防止在甲仓库的卡片上确认乙仓库的更新。
+    if (text(plan?.repository) && !sameRepository(row.repository, text(plan?.repository))) {
+      error.value = '更新计划来源与当前卡片不一致，已取消更新。'
+      return
+    }
+    const expectedInstalled = text(update.installedVersion) || row.installedVersion
+    if (text(plan?.installedVersion) && expectedInstalled && text(plan.installedVersion) !== expectedInstalled) {
+      error.value = '插件已装版本已变化，请重新检查更新。'
       return
     }
     const parts = stepParts(asSteps(plan.steps), asComponents(plan.components))

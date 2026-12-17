@@ -10,7 +10,7 @@ import Button from '@/components/ui/Button.vue'
 import Card from '@/components/ui/Card.vue'
 import CardContent from '@/components/ui/CardContent.vue'
 import Icon from '@/components/ui/Icon.vue'
-import { api } from '@/lib/api'
+import { api, post } from '@/lib/api'
 import { themeMode } from '@/lib/theme'
 
 // 契约来源（均按源码核实）：
@@ -42,6 +42,10 @@ const LOAD_TIMEOUT_MS = 15000
 
 const hash = ref(typeof window === "undefined" ? "" : window.location.hash)
 const entries = ref<PluginPageEntry[]>([])
+// /api/status 的插件运行状态：页面所属插件未运行时不再加载失效页面，改为显示状态与启用入口。
+const plugins = ref<any[]>([])
+const pluginBusy = ref(false)
+const pluginError = ref("")
 const statusLoading = ref(true)
 const statusError = ref("")
 const frameState = ref<FrameState>("loading")
@@ -151,13 +155,68 @@ const matchedEntry = computed<PluginPageEntry | null>(() => {
 const pageTitle = computed(() => {
   const override = props.title.trim()
   if (override) return override
-  return matchedEntry.value?.title || pluginTargetPage.value?.title || "插件页面"
+  return matchedEntry.value?.title || pluginTargetPage.value?.title || ownerPlugin.value?.name || "插件页面"
 })
 
 const statusReady = computed(() => !statusLoading.value && !statusError.value)
 const revoked = computed(
   () => !!resolvedPath.value && statusReady.value && !entries.value.some((entry) => entry.path === resolvedPath.value),
 )
+
+// 页面归属插件：优先取页面列表里的 owner；页面被撤销时按 /plugins/<id>/ 前缀推断。
+const ownerId = computed(() => {
+  const entry = matchedEntry.value
+  if (entry?.owner) return entry.owner
+  // #plugin:<id> 时插件可能已停用、页面未注册：按 hash 里的 id 判断插件状态。
+  if (hashTarget.value.kind === "plugin") return hashTarget.value.id
+  const path = resolvedPath.value
+  if (!path) return ""
+  const prefix = path.startsWith("/plugins/") ? path.slice("/plugins/".length) : ""
+  const candidates = plugins.value.filter((plugin: any) => typeof plugin?.id === "string" && prefix.startsWith(plugin.id + "/"))
+  candidates.sort((a: any, b: any) => b.id.length - a.id.length)
+  return candidates[0]?.id ?? ""
+})
+const ownerPlugin = computed<any | null>(() => {
+  const id = ownerId.value
+  if (!id) return null
+  return plugins.value.find((plugin: any) => plugin?.id === id) ?? null
+})
+const ownerActive = computed(() => ownerPlugin.value?.status === "active")
+// 属于声明 console.groupChildren 的父插件的子插件：页面收在父入口下。
+const parentPlugin = computed<any | null>(() => {
+  const id = ownerId.value
+  if (!id) return null
+  return (
+    plugins.value
+      .filter((plugin: any) => plugin?.console?.groupChildren === true && typeof plugin.id === "string" && plugin.id !== id && id.startsWith(plugin.id + "/"))
+      .sort((a: any, b: any) => b.id.length - a.id.length)[0] ?? null
+  )
+})
+const pluginStatusLabels: Record<string, string> = {
+  active: "运行中",
+  stopped: "已停用",
+  blocked: "等待依赖",
+  failed: "加载失败",
+  loading: "加载中",
+}
+const ownerStatusLabel = computed(() => pluginStatusLabels[String(ownerPlugin.value?.status ?? "")] ?? String(ownerPlugin.value?.status ?? ""))
+const pageBlocked = computed(() => statusReady.value && !!ownerPlugin.value && !ownerActive.value)
+const pageLoadable = computed(() => !!resolvedPath.value && !pageBlocked.value)
+
+async function startOwnerPlugin() {
+  const owner = ownerPlugin.value
+  if (!owner || pluginBusy.value) return
+  pluginBusy.value = true
+  pluginError.value = ""
+  try {
+    await post("/api/plugin", { id: owner.id, action: "start" })
+    await loadStatus()
+  } catch (caught: any) {
+    pluginError.value = String(caught?.message ?? "启用插件失败")
+  } finally {
+    pluginBusy.value = false
+  }
+}
 const pendingLookup = computed(
   () => !usingOverride.value && hashTarget.value.kind === "plugin" && !resolvedPath.value && statusLoading.value,
 )
@@ -179,7 +238,7 @@ function beginFrame() {
   clearLoadTimer()
   frameError.value = ""
   frameState.value = "loading"
-  if (!resolvedPath.value) return
+  if (!resolvedPath.value || pageBlocked.value) return
   loadTimer = setTimeout(() => {
     loadTimer = undefined
     if (frameState.value === "loading") {
@@ -225,9 +284,10 @@ async function loadStatus() {
   const seq = ++statusSeq
   statusLoading.value = true
   try {
-    const data = await api<{ pluginPages?: unknown }>("/api/status")
+    const data = await api<{ pluginPages?: unknown; plugins?: unknown }>("/api/status")
     if (seq !== statusSeq) return
     entries.value = toPageEntries(data?.pluginPages)
+    plugins.value = Array.isArray(data?.plugins) ? (data.plugins as any[]).filter((plugin: any) => plugin && !plugin.builtin) : []
     statusError.value = ""
   } catch (caught: any) {
     if (seq !== statusSeq) return
@@ -251,6 +311,10 @@ function syncHash() {
 }
 
 watch(frameKey, beginFrame, { immediate: true })
+watch([pageBlocked, pageLoadable], () => {
+  if (pageLoadable.value) beginFrame()
+  else clearLoadTimer()
+})
 watch(themeMode, () => postThemeToFrame())
 
 onMounted(() => {
@@ -289,15 +353,44 @@ onUnmounted(() => {
     <Icon name="puzzle" class="mt-0.5" />
     <p class="min-w-0 break-all font-mono text-xs leading-relaxed text-muted-foreground">{{ resolvedPath }}</p>
   </div>
+  <p v-if="parentPlugin" class="mb-3 text-xs text-muted-foreground">
+    属于父插件「{{ parentPlugin.name || parentPlugin.id }}」<a :href="'#plugin:' + encodeURIComponent(parentPlugin.id)" class="ml-1 text-accent-foreground underline-offset-4 hover:underline">打开父插件设置</a>
+  </p>
 
   <Alert v-if="statusError && resolvedPath" tone="muted" class="mb-3 break-all">
     无法读取插件页面列表（{{ statusError }}），无法确认该页面是否仍然有效；仍会尝试加载。
   </Alert>
-  <Alert v-if="revoked" tone="warning" class="mb-3 break-all">
+  <Alert v-if="revoked && !pageBlocked" tone="warning" class="mb-3 break-all">
     当前插件页面列表中没有该路径，页面可能已被撤销或插件已停用；仍会尝试加载，若无法打开请返回插件管理页确认状态。
   </Alert>
 
-  <template v-if="resolvedPath">
+  <!-- 所属插件未运行：不再加载失效页面，直接显示状态与启用入口（与旧控制台一致）。 -->
+  <Card v-if="pageBlocked">
+    <CardContent class="flex flex-col items-center gap-2 py-12 text-center">
+      <span class="grid size-11 place-items-center rounded-lg bg-muted text-muted-foreground">
+        <Icon name="puzzle" class="size-5" />
+      </span>
+      <p class="text-sm font-semibold">{{ ownerPlugin.name || ownerPlugin.id }} 当前{{ ownerStatusLabel }}</p>
+      <p class="max-w-[46ch] text-xs leading-relaxed text-muted-foreground">
+        插件页面需要插件运行后才能打开。启用或重载插件后，已有设置会保留。
+      </p>
+      <Alert v-if="ownerPlugin.error" tone="danger" class="mt-1 w-full max-w-[56ch] break-all">{{ ownerPlugin.error }}</Alert>
+      <Alert v-if="pluginError" tone="danger" class="mt-1 w-full max-w-[56ch] break-all">{{ pluginError }}</Alert>
+      <div class="mt-1 flex flex-wrap items-center justify-center gap-2">
+        <Button size="sm" :disabled="pluginBusy" @click="startOwnerPlugin">
+          <Icon name="refresh" />{{ pluginBusy ? '正在启用…' : '启用插件' }}
+        </Button>
+        <a
+          href="#plugins"
+          class="inline-flex h-8 items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+        >
+          <Icon name="puzzle" />前往插件管理
+        </a>
+      </div>
+    </CardContent>
+  </Card>
+
+  <template v-else-if="resolvedPath">
     <div
       v-if="frameState === 'failed'"
       class="flex h-[calc(100dvh-13rem)] w-full flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card p-5 text-center"

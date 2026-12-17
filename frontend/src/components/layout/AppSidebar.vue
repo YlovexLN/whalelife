@@ -27,19 +27,58 @@ const modelCount = computed(() => {
 })
 
 // 插件页面导航：只列出已注册且 navigation:true 的页面，与旧控制台一致。
+// 声明了 console.groupChildren 的父插件会把子插件的页面收进父入口（见 core/ui/extensions.js extensionNavigation）。
+function pluginList(): any[] {
+  return (Array.isArray(props.status?.plugins) ? props.status.plugins : []).filter((plugin: any) => plugin && !plugin.builtin)
+}
+function belongs(id: string, parent: string) {
+  return id === parent || id.startsWith(parent + "/")
+}
+function pluginGroupFor(id: string): any | null {
+  return (
+    pluginList()
+      .filter((plugin: any) => plugin?.console?.groupChildren === true && typeof plugin.id === "string" && belongs(id, plugin.id))
+      .sort((a: any, b: any) => String(a.id).length - String(b.id).length)[0] ?? null
+  )
+}
+// 当前打开的子插件页面也归到父入口高亮（与旧控制台 extensionActiveKey 一致）。
+function activeGroupId(): string {
+  const current = pluginHash.value
+  if (!current) return ""
+  if (current.kind === "plugin") return pluginGroupFor(current.value)?.id ?? current.value
+  if (current.kind === "extension") {
+    const pages = Array.isArray(props.status?.pluginPages) ? props.status.pluginPages : []
+    const entry = pages.find((page: any) => page?.path === current.value)
+    const owner = entry?.owner || pluginList().filter((p: any) => typeof p.id === "string" && current.value.startsWith("/plugins/" + p.id + "/")).sort((a: any, b: any) => b.id.length - a.id.length)[0]?.id || ""
+    return owner ? pluginGroupFor(owner)?.id ?? "" : ""
+  }
+  return ""
+}
 const pluginPages = computed<any[]>(() => {
   const pages = props.status?.pluginPages
   if (!Array.isArray(pages)) return []
-  const active = new Set((Array.isArray(props.status?.plugins) ? props.status.plugins : []).filter((plugin: any) => plugin?.status === "active").map((plugin: any) => plugin.id))
-  return pages.filter((page: any) => page?.navigation === true && active.has(page.owner))
+  const active = new Set(pluginList().filter((plugin: any) => plugin.status === "active").map((plugin: any) => plugin.id))
+  const activeGroup = activeGroupId()
+  const seen = new Set<string>()
+  const rows: any[] = []
+  for (const page of pages) {
+    if (!page || page.navigation !== true || !active.has(page.owner)) continue
+    const root = pluginGroupFor(page.owner)
+    const key = root ? "plugin:" + root.id : "extension:" + page.path
+    if (seen.has(key)) continue
+    seen.add(key)
+    rows.push({
+      key,
+      href: root ? "#plugin:" + encodeURIComponent(root.id) : pageHref(page.path),
+      title: (root && (root.name || root.id)) || page.title || page.path,
+      active: root ? (pluginHash.value?.kind === "plugin" && pluginHash.value.value === root.id) || activeGroup === root.id : pluginHash.value?.kind === "extension" && pluginHash.value.value === page.path,
+    })
+  }
+  return rows
 })
 
 function pageHref(path: string) {
   return "#extension:" + encodeURIComponent(path)
-}
-
-function pageActive(path: string) {
-  return pluginHash.value?.kind === "extension" && pluginHash.value.value === path
 }
 </script>
 
@@ -93,14 +132,14 @@ function pageActive(path: string) {
       <nav class="grid gap-1" aria-label="插件页面导航">
         <a
           v-for="page in pluginPages"
-          :key="page.path"
-          :href="pageHref(page.path)"
-          :aria-current="pageActive(page.path) ? 'page' : undefined"
-          :class="cn('flex min-w-0 items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] transition-colors', pageActive(page.path) ? 'bg-primary-soft font-semibold text-accent-foreground' : 'font-normal text-muted-foreground hover:bg-accent hover:text-accent-foreground')"
+          :key="page.key"
+          :href="page.href"
+          :aria-current="page.active ? 'page' : undefined"
+          :class="cn('flex min-w-0 items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] transition-colors', page.active ? 'bg-primary-soft font-semibold text-accent-foreground' : 'font-normal text-muted-foreground hover:bg-accent hover:text-accent-foreground')"
           @click="emit('close')"
         >
           <Icon name="puzzle" class="size-[18px]" />
-          <span class="truncate">{{ page.title || page.path }}</span>
+          <span class="truncate">{{ page.title }}</span>
         </a>
       </nav>
     </template>

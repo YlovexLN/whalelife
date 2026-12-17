@@ -33,6 +33,9 @@ const saving = ref(false)
 const error = ref('')
 const notice = ref('')
 let seq = 0
+// 表单当前所属档案：只有与 props.sessionId 一致、且读取成功时才能保存。
+const loadedSessionId = ref('')
+const dataReady = computed(() => loadedSessionId.value === props.sessionId && revision.value !== '')
 
 const charCount = computed(() => Array.from(text.value).length)
 const overLimit = computed(() => charCount.value > 100)
@@ -49,21 +52,36 @@ function previewText(value?: string) {
   return chars.length > 36 ? chars.slice(0, 36).join('') + '…' : chars.join('')
 }
 
+function resetForSession() {
+  text.value = ''
+  original.value = ''
+  revision.value = ''
+  history.value = []
+  selectedHistory.value = '0'
+  loadedSessionId.value = ''
+  error.value = ''
+  notice.value = ''
+}
+
 async function load() {
   if (!props.sessionId) return
+  const target = props.sessionId
   const cur = ++seq
   loading.value = true
   error.value = ''
   try {
-    const data = await api<LocalFactsResponse>('/api/memory/local-facts?id=' + encodeURIComponent(props.sessionId))
-    if (cur !== seq) return
+    const data = await api<LocalFactsResponse>('/api/memory/local-facts?id=' + encodeURIComponent(target))
+    if (cur !== seq || props.sessionId !== target) return
     text.value = String(data?.text ?? '')
     original.value = text.value
     revision.value = String(data?.revision ?? '')
     history.value = Array.isArray(data?.history) ? data.history : []
     selectedHistory.value = '0'
+    loadedSessionId.value = target
   } catch (caught: any) {
-    if (cur !== seq) return
+    if (cur !== seq || props.sessionId !== target) return
+    // 读取失败时清掉旧档案的正文，避免拿上一个档案的内容去保存。
+    resetForSession()
     error.value = String(caught?.message ?? '无法读取独立事实')
   } finally {
     if (cur === seq) loading.value = false
@@ -71,7 +89,7 @@ async function load() {
 }
 
 watch(() => props.sessionId, () => {
-  notice.value = ''
+  resetForSession()
   load()
 }, { immediate: true })
 
@@ -83,22 +101,26 @@ function loadHistoryItem() {
 }
 
 async function save() {
-  if (!props.sessionId || saving.value || overLimit.value) return
+  const target = props.sessionId
+  if (!target || saving.value || overLimit.value || !dataReady.value) return
   saving.value = true
   error.value = ''
   notice.value = ''
   try {
     const res = await post<LocalFactsResponse>('/api/memory/local-facts', {
-      id: props.sessionId,
+      id: target,
       text: text.value,
       revision: revision.value,
     })
+    if (props.sessionId !== target) return
     text.value = String(res?.text ?? text.value)
     original.value = text.value
     revision.value = String(res?.revision ?? revision.value)
+    loadedSessionId.value = target
     notice.value = '独立事实已保存，下一轮对话起生效。'
     await load()
   } catch (caught: any) {
+    if (props.sessionId !== target) return
     error.value = caught?.status === 409 ? '独立事实版本已变化，请重新读取后再保存。' : String(caught?.message ?? '保存独立事实失败')
   } finally {
     saving.value = false
@@ -115,7 +137,8 @@ async function save() {
     <CardContent class="flex flex-col gap-3">
       <Alert v-if="error" tone="danger" role="alert">{{ error }}</Alert>
       <Alert v-if="notice" tone="success" role="status">{{ notice }}</Alert>
-      <p v-if="loading && !revision" class="text-xs text-muted-foreground">正在读取独立事实…</p>
+      <p v-if="loading && !dataReady" class="text-xs text-muted-foreground">正在读取独立事实…</p>
+      <p v-else-if="!dataReady" class="text-xs text-muted-foreground">尚未读取到当前档案的独立事实，保存暂不可用；请点击「重新读取」。</p>
       <template v-else>
         <Textarea
           v-model="text"
@@ -143,7 +166,7 @@ async function save() {
       <Button variant="outline" size="sm" :disabled="loading || saving" @click="load">
         <Icon name="refresh" />重新读取
       </Button>
-      <Button size="sm" :disabled="saving || overLimit || !dirty" @click="save">
+      <Button size="sm" :disabled="saving || overLimit || !dirty || !dataReady" @click="save">
         <Icon name="check" />{{ saving ? '保存中…' : '保存独立事实' }}
       </Button>
     </CardFooter>

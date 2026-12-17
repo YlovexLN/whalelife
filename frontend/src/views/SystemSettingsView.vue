@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -354,6 +354,22 @@ async function loadAccess() {
   }
 }
 
+// 启动设置与访问设置共用同一份配置版本：启动设置保存成功后，把访问表单的版本同步到最新，
+// 避免接着保存访问密码时仍带旧 revision 而被 409 拒绝。保留用户尚未提交的草稿内容。
+async function syncAccessRevision() {
+  try {
+    const fresh = await api<ConsoleAccessView>('/api/console/access')
+    if (!access.value) {
+      access.value = fresh
+      applyAccessDraft(fresh)
+      return
+    }
+    access.value = fresh
+  } catch {
+    // 同步失败不阻塞本次保存；下次保存仍会按当前版本提示冲突。
+  }
+}
+
 async function saveAccess() {
   const current = access.value
   if (!current || accessSaving.value) return
@@ -444,6 +460,8 @@ async function saveStartup() {
     startup.value = value
     startupDraft.value = value
     startupNotice.value = '启动设置已保存，将在下次启动 WhaleLife 时生效。'
+    // 这次写入会推进配置版本；同步访问表单的版本号，避免紧接着保存访问设置时被判为冲突。
+    await syncAccessRevision()
   } catch (caught: any) {
     startupError.value = conflictAwareError(caught, '保存启动设置失败')
   } finally {
@@ -683,6 +701,8 @@ const diagApplyConfirm = ref<'' | 'enable' | 'disable'>('')
 const diagActionError = ref('')
 const diagActionNotice = ref('')
 let diagSeq = 0
+// 付费对照测试可随时取消：中止请求后服务端会停止后续请求，避免继续产生用量。
+let diagAbort: AbortController | null = null
 
 const cacheModeLabels: Record<string, string> = {
   standard: '标准布局',
@@ -875,19 +895,26 @@ function cancelDiagTest() {
   if (!diagTesting.value) diagTestConfirm.value = false
 }
 
+function cancelDiagTestRun() {
+  diagAbort?.abort()
+}
+
 async function submitDiagTest() {
   const data = diag.value
   if (!data || diagTesting.value || !data.confirm_token) return
   diagTesting.value = true
   diagActionError.value = ''
   diagActionNotice.value = ''
+  const controller = new AbortController()
+  diagAbort = controller
   try {
     const result = await post<CacheProbeResult>('/api/cache-diagnostics/test', {
       model: data.model,
       revision: data.revision,
       confirm_token: data.confirm_token,
       confirm_paid: true,
-    })
+    }, { signal: controller.signal })
+    if (controller.signal.aborted) return
     diagTestConfirm.value = false
     const next: CacheDiagnostics = { ...data, result }
     delete next.confirm_token
@@ -896,8 +923,13 @@ async function submitDiagTest() {
     else if (result.verdict === 'keep') diagActionNotice.value = '对照测试完成：稳定前缀未显示更省，建议保持当前设置。'
     else diagActionNotice.value = '对照测试完成：' + (result.message || '结论不明确，建议保持当前设置。')
   } catch (caught: any) {
-    diagActionError.value = conflictAwareError(caught, '对照测试失败')
+    const aborted = controller.signal.aborted || caught?.name === 'AbortError'
+    if (aborted) {
+      diagTestConfirm.value = false
+      diagActionNotice.value = '对照测试已取消，未保存任何设置。'
+    } else diagActionError.value = conflictAwareError(caught, '对照测试失败')
   } finally {
+    if (diagAbort === controller) diagAbort = null
     diagTesting.value = false
   }
 }
@@ -970,8 +1002,14 @@ onMounted(() => {
   void loadCacheModels()
 })
 
+// 切到其它分区时停止在途的付费对照测试，避免继续产生用量。
+watch(activeTab, (next, previous) => {
+  if (previous === 'cache' && next !== 'cache' && diagTesting.value) cancelDiagTestRun()
+})
+
 onUnmounted(() => {
   stopHostPoll()
+  if (diagTesting.value) cancelDiagTestRun()
 })
 </script>
 
@@ -1533,6 +1571,7 @@ onUnmounted(() => {
               >
                 <Icon name="alert" />{{ diagTesting ? '测试中…' : '付费对照测试' }}
               </Button>
+              <Button v-if="diagTesting" variant="ghost" size="sm" @click="cancelDiagTestRun">取消测试</Button>
             </div>
             <ConfirmBar
               v-if="diagTestConfirm"

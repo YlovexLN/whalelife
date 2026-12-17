@@ -17,6 +17,7 @@ import {
   pendingLimitReached,
   readDraft,
   reconcileEchoes,
+  sessionDrafts,
   reconcilePending,
   rememberPendingRound as rememberPendingEntry,
   stashDraft as stashDraftEntry,
@@ -83,6 +84,10 @@ const nearBottom = ref(true)
 const attachments = ref<Attachment[]>([])
 const attachError = ref("")
 const dragActive = ref(false)
+// 读图是异步的：按会话计数，读图未完成时不允许提交，避免只发出文字。
+const decodingBySession = ref<Record<string, number>>({})
+// 页面打开时的人格：发送时带上，若期间其他窗口切换了人格，主干会拒绝并提示刷新。
+const activePersona = ref("")
 // 图片/音频加载失败记录：失败后在原位显示占位与路径文本。
 const failedMedia = ref<Set<string>>(new Set())
 // 顶部紧凑上下文状态条（GET /api/session/context?id=...）。
@@ -106,6 +111,8 @@ let rootEl: HTMLElement | null = null
 let panelEl: HTMLElement | null = null
 let scrollEl: HTMLElement | null = null
 let fileInputEl: HTMLInputElement | null = null
+// 旧会话迁移只做一次：之后都用主干已确定的当前会话。
+let legacySessionMigrated = false
 let resizeObserver: ResizeObserver | undefined
 // 本轮补充（append）在途记录：messageId -> 原文，回执失败时据此把原文放回输入框。
 const pendingAppends = new Map<string, string>()
@@ -121,7 +128,8 @@ const currentUnsentAppends = computed(() => {
 
 // ---- 按会话隔离的输入草稿 ----
 // 每个会话各自保存未发送的文字与图片草稿；切换会话不会把 A 的草稿带进 B 发出去。
-const drafts = new Map<string, Draft>()
+// 跨页面保留：草稿表放在模块级，切到别的视图再回来也能恢复。
+const drafts = sessionDrafts
 let draftSessionId = ""
 
 function stashDraft() {
@@ -144,12 +152,19 @@ watch(sessionId, (next) => {
 
 // ---- 待确认附件（断线/未确认轮次） ----
 function readPendingRounds(): Record<string, PendingRound[]> {
+  const result: Record<string, PendingRound[]> = {}
   try {
     const raw = window.sessionStorage.getItem(PENDING_KEY)
-    if (!raw) return {}
+    if (!raw) {
+      // 新版还没写过记录时，也要读取旧控制台留下的待确认图片。
+      mergeLegacyPendingRounds(result)
+      return result
+    }
     const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
-    const result: Record<string, PendingRound[]> = {}
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      mergeLegacyPendingRounds(result)
+      return result
+    }
     for (const [sid, list] of Object.entries(parsed)) {
       if (!Array.isArray(list)) continue
       const rounds: PendingRound[] = []
@@ -174,9 +189,60 @@ function readPendingRounds(): Record<string, PendingRound[]> {
       }
       if (rounds.length) result[sid] = rounds
     }
+    // 兼容旧控制台写在 sessionStorage('pending-attachments') 的待确认记录：
+    // 旧版只存 { text, images:[{dataUrl,mimeType}], at, clientId }，新版也要能看到并恢复。
+    mergeLegacyPendingRounds(result)
     return result
   } catch {
-    return {}
+    // 新版记录损坏时仍尝试读取旧格式。
+    mergeLegacyPendingRounds(result)
+    return result
+  }
+}
+
+// 旧格式只迁移一次：合并后写入新键并删掉旧键，避免恢复/丢弃后再次被旧数据带回来。
+let legacyPendingMigrated = false
+
+function mergeLegacyPendingRounds(result: Record<string, PendingRound[]>) {
+  try {
+    const raw = window.sessionStorage.getItem("pending-attachments")
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+    for (const [sid, value] of Object.entries(parsed)) {
+      const list = Array.isArray(value) ? value : [value]
+      const rounds = result[sid] ?? []
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue
+        const row = item as Record<string, any>
+        if (typeof row.text !== "string" || !Array.isArray(row.images)) continue
+        const clientId = typeof row.clientId === "string" && /^web_[A-Za-z0-9_-]{4,40}$/.test(row.clientId) ? row.clientId : ""
+        if (clientId && rounds.some((entry) => entry.clientId === clientId)) continue
+        const images = row.images.filter((img: any) => img && typeof img.dataUrl === "string" && typeof img.mimeType === "string").map((img: any) => {
+          const comma = String(img.dataUrl).indexOf(",")
+          return {
+            id: uid(),
+            name: typeof img.name === "string" ? img.name : "图片",
+            mimeType: String(img.mimeType),
+            size: typeof img.size === "number" ? img.size : 0,
+            dataUrl: String(img.dataUrl),
+            base64: comma >= 0 ? String(img.dataUrl).slice(comma + 1) : "",
+          }
+        }).filter((img: any) => img.base64)
+        if (!images.length && row.imagesDegraded !== true) continue
+        rounds.push({
+          clientId,
+          text: row.text,
+          at: typeof row.at === "number" && Number.isFinite(row.at) ? row.at : Date.now(),
+          images,
+          ...(images.length ? {} : { imagesDegraded: true }),
+        })
+      }
+      if (rounds.length) result[sid] = rounds
+    }
+    legacyPendingMigrated = true
+  } catch {
+    // 旧格式损坏时忽略，不影响新版自己的记录。
   }
 }
 
@@ -226,6 +292,16 @@ function savePendingRounds(newest?: PendingRound) {
   pendingSaveFailed.value = true
 }
 
+// 旧格式迁移：先写入新键再删旧键，避免恢复/丢弃后又被旧数据带回来。
+if (legacyPendingMigrated) {
+  savePendingRounds()
+  try {
+    window.sessionStorage.removeItem("pending-attachments")
+  } catch {
+    // 存不进会话存储也不影响本次显示。
+  }
+}
+
 function rememberPendingRound(pending: PendingSend | null) {
   if (!pending) return
   const entry: PendingRound = {
@@ -268,11 +344,25 @@ function restorePendingRound(entry: PendingRound) {
     if (!composer.value.trim()) composer.value = entry.text
     else if (!composer.value.includes(entry.text)) composer.value = composer.value + "\n" + entry.text
   }
-  clearPendingRound(sessionId.value, entry.clientId)
+  removePendingEntry(entry)
 }
 
 function discardPendingRound(entry: PendingRound) {
-  clearPendingRound(sessionId.value, entry.clientId)
+  removePendingEntry(entry)
+}
+
+// 旧版迁移来的条目可能没有 clientId：按对象本身移除，避免把同会话其它待确认轮次一起清掉。
+function removePendingEntry(entry: PendingRound) {
+  if (entry.clientId) {
+    clearPendingRound(sessionId.value, entry.clientId)
+    return
+  }
+  const list = (pendingRounds.value[sessionId.value] || []).filter((item) => item !== entry)
+  const next = { ...pendingRounds.value }
+  if (list.length) next[sessionId.value] = list
+  else delete next[sessionId.value]
+  pendingRounds.value = next
+  savePendingRounds()
 }
 
 const busy = computed(() => pendingSend.value !== null || stream.value !== null)
@@ -286,11 +376,13 @@ const canAppend = computed(() =>
   !switching.value &&
   sessionId.value !== "",
 )
+const decodingCurrent = computed(() => (decodingBySession.value[sessionId.value] ?? 0) > 0)
 const canSend = computed(() =>
   (composer.value.trim().length > 0 || attachments.value.length > 0) &&
   !busy.value &&
   !switching.value &&
   !loadingHistory.value &&
+  !decodingCurrent.value &&
   connection.value === "open" &&
   sessionId.value !== "",
 )
@@ -663,6 +755,18 @@ async function addFiles(files: File[]) {
   attachError.value = ""
   // 读图是异步的：完成时若已切换会话，丢弃这次结果，避免图片挂到另一个会话的草稿上。
   const targetSession = sessionId.value
+  if (!targetSession) return
+  const bump = (delta: number) => {
+    const next = (decodingBySession.value[targetSession] ?? 0) + delta
+    if (next > 0) decodingBySession.value = { ...decodingBySession.value, [targetSession]: next }
+    else {
+      const copy = { ...decodingBySession.value }
+      delete copy[targetSession]
+      decodingBySession.value = copy
+    }
+  }
+  bump(1)
+  try {
   for (const file of files) {
     if (sessionId.value !== targetSession) return
     if (appendMode.value) {
@@ -717,6 +821,9 @@ async function addFiles(files: File[]) {
     } catch {
       attachError.value = "读取图片失败，请重试"
     }
+  }
+  } finally {
+    bump(-1)
   }
 }
 
@@ -787,6 +894,8 @@ function handleSocketMessage(data: any) {
   }
   if (data.type === "context") {
     // core/channels.ts：排队时 onContext({ queued: true })；人格变化时带 contextReset。
+    // personaId/personaName 是本轮实际使用的人格，记下来供后续发送校验。
+    if (typeof data.personaId === "string" && data.personaId) activePersona.value = data.personaId
     if (data.queued === true) hint.value = "当前会话正在处理其他请求，本轮已排队等待。"
     else if (data.contextReset === true) hint.value = "人格已更新，本轮使用新的人格上下文；旧记录保留。"
     return
@@ -885,6 +994,12 @@ function handleAppendResult(data: any) {
     return
   }
   turnError.value = message
+  // 同一会话里已经有草稿时也不直接拼进去：单独保留，由用户决定是否合并或丢弃。
+  if (restore && (composer.value.trim() || attachments.value.length)) {
+    queueUnsentAppend(origin || sessionId.value, restore)
+    hint.value = "有一句补充没送进去，已单独保留；可在上方选择放回输入框或丢弃。"
+    return
+  }
   restoreToComposer(restore)
 }
 
@@ -1184,6 +1299,16 @@ async function loadOlder() {
   }
 }
 
+// 记录页面打开时的聊天人格：发送时带上，用于发现其他窗口已切换人格。
+async function loadActivePersona() {
+  try {
+    const data = await api<{ persona?: string }>("/api/status")
+    if (!disposed && typeof data?.persona === "string" && data.persona) activePersona.value = data.persona
+  } catch {
+    // 读取失败不阻塞对话；发送时只是不带人格校验。
+  }
+}
+
 async function bootstrap() {
   actionError.value = ""
   loadError.value = ""
@@ -1191,16 +1316,45 @@ async function bootstrap() {
   turnError.value = ""
   hint.value = ""
   try {
-    const current = await api<{ id?: string }>("/api/session/current")
+    // 与旧控制台一致：首次加载时把浏览器记住的会话作为 legacyId 交给主干做一次性迁移；
+    // 主干已有明确选择时不会用旧值覆盖（core/memory.ts currentSession）。
+    let legacyId: string | undefined
+    if (!legacySessionMigrated) {
+      try {
+        const saved = window.localStorage.getItem("whaleSession")
+        if (saved && /^[a-zA-Z0-9_-]{1,100}$/.test(saved)) legacyId = saved
+      } catch {
+        // 隐私模式下读不到 localStorage，忽略即可。
+      }
+    }
+    const current = await post<{ id?: string }>("/api/session/current", legacyId ? { legacyId } : {})
+    legacySessionMigrated = true
     if (disposed) return
-    if (current && typeof current.id === "string" && current.id) sessionId.value = current.id
+    if (current && typeof current.id === "string" && current.id) {
+      sessionId.value = current.id
+      try {
+        window.localStorage.setItem("whaleSession", current.id)
+      } catch {
+        // 写不进 localStorage 不影响本次使用。
+      }
+    }
   } catch (caught: any) {
     if (!disposed) actionError.value = "无法读取当前会话：" + errorText(caught, "请求失败")
   }
   if (disposed) return
-  await refreshSessions()
+  await Promise.all([refreshSessions(), loadActivePersona()])
   if (disposed) return
   await Promise.all([loadHistory(), loadContext()])
+}
+
+// 与旧控制台一致：把当前会话 id 记到 localStorage('whaleSession')，方便旧入口/其他标签页沿用。
+function rememberSessionForLegacy(id: string) {
+  if (!id) return
+  try {
+    window.localStorage.setItem("whaleSession", id)
+  } catch {
+    // 隐私模式下写不进 localStorage，不影响本次使用。
+  }
 }
 
 function retry() {
@@ -1238,6 +1392,7 @@ async function selectSession(nextId: string) {
     if (disposed) return
     const id = result && typeof result.id === "string" && result.id ? result.id : nextId
     sessionId.value = id
+    rememberSessionForLegacy(id)
     stream.value = null
     messages.value = []
     paging.value = { start: 0, end: 0, total: 0, hasMore: false }
@@ -1267,6 +1422,7 @@ async function createSession() {
     if (disposed) return
     const id = result && typeof result.id === "string" ? result.id : ""
     if (!id) throw new Error("服务未返回新会话 ID")
+    rememberSessionForLegacy(id)
     sessionId.value = id
     stream.value = null
     messages.value = []
@@ -1285,6 +1441,11 @@ function send() {
   const text = composer.value.trim()
   const imgs = attachments.value.slice()
   if ((!text && !imgs.length) || !canSend.value) return
+  // 读图还没完成时不提交：否则会先发出文字，图片留在输入区跟到下一轮。
+  if (decodingCurrent.value) {
+    turnError.value = "图片还在处理，转完再发。"
+    return
+  }
   const sid = sessionId.value
   const ws = socket
   if (!sid) {
@@ -1324,12 +1485,14 @@ function send() {
   stream.value = { sessionId: sid, turn: "", text: "", rounds: [], clientMessageId }
   nearBottom.value = true
   try {
-    const payload: { session: string; expectedSession: string; clientMessageId: string; text: string; images?: { mimeType: string; data: string }[] } = {
+    const payload: { session: string; expectedSession: string; clientMessageId: string; text: string; persona?: string; images?: { mimeType: string; data: string }[] } = {
       session: sid,
       expectedSession: sid,
       clientMessageId,
       text,
     }
+    // 带上页面打开时的人格：其他窗口切换过人格时，主干会拒绝本轮，避免用错人格或专属模型。
+    if (activePersona.value) payload.persona = activePersona.value
     if (images.length) payload.images = images
     ws.send(JSON.stringify(payload))
   } catch (caught: any) {
@@ -1402,6 +1565,12 @@ function onComposerKeydown(event: KeyboardEvent) {
     hint.value = "上一轮回复还在进行中，请稍候。"
     return
   }
+  // 读图未完成前不提交，提示转完再发（与旧控制台一致）。
+  if (decodingCurrent.value) {
+    event.preventDefault()
+    hint.value = "图片还在处理，转完再发。"
+    return
+  }
   event.preventDefault()
   if (canSend.value) send()
 }
@@ -1435,6 +1604,8 @@ onUnmounted(() => {
     cancelAnimationFrame(rafId)
     rafId = 0
   }
+  // 离开对话页时把当前草稿存进共享表，回到对话页可恢复。
+  stashDraft()
   attachments.value = []
   pendingAppends.clear()
   const ws = socket

@@ -34,6 +34,8 @@ const configRevision = ref('')
 const originalName = ref('')
 const originalModel = ref('')
 const originalPrompt = ref('')
+// 当前表单属于哪个人格：只有它与选中的 id 一致且读取成功时才允许保存。
+const loadedPersonaId = ref('')
 
 const loading = ref(true)
 const loadingPrompt = ref(false)
@@ -85,6 +87,22 @@ const dirty = computed(
     prompt.value !== originalPrompt.value,
 )
 
+// 目标人格的正文还没读到（切换中/读取失败）时不允许保存，避免把当前表单写到别的人格。
+const promptReady = computed(
+  () => !!selected.value && loadedPersonaId.value === selectedId.value && !loadingPrompt.value,
+)
+
+function clearPromptForm() {
+  editName.value = ''
+  editModel.value = ''
+  prompt.value = ''
+  originalName.value = ''
+  originalModel.value = ''
+  originalPrompt.value = ''
+  promptRevision.value = ''
+  loadedPersonaId.value = ''
+}
+
 async function loadConfig() {
   loading.value = true
   error.value = ''
@@ -105,21 +123,20 @@ async function loadConfig() {
 
 async function loadPrompt(id: string) {
   if (!id) {
-    editName.value = ''
-    editModel.value = ''
-    prompt.value = ''
-    originalName.value = ''
-    originalModel.value = ''
-    originalPrompt.value = ''
-    promptRevision.value = ''
+    clearPromptForm()
     return
   }
+  const target = id
+  // 切换人格立即清空旧表单；读取完成前保存不可用。
+  clearPromptForm()
   loadingPrompt.value = true
   error.value = ''
   try {
-    const meta = personas.value.find((item) => item.id === id)
-    const data = await api<any>('/api/persona?id=' + encodeURIComponent(id))
-    const nextName = String(meta?.name ?? data?.name ?? id)
+    const meta = personas.value.find((item) => item.id === target)
+    const data = await api<any>('/api/persona?id=' + encodeURIComponent(target))
+    if (selectedId.value !== target) return
+    if (typeof data?.id === 'string' && data.id !== target) return
+    const nextName = String(meta?.name ?? data?.name ?? target)
     const nextModel = typeof meta?.model === 'string' ? meta.model : ''
     const nextPrompt = String(data?.prompt ?? '')
     editName.value = nextName
@@ -130,10 +147,14 @@ async function loadPrompt(id: string) {
     originalPrompt.value = nextPrompt
     promptRevision.value = String(data?.revision ?? '')
     configRevision.value = String(config.value?.revision ?? '')
+    loadedPersonaId.value = target
   } catch (caught: any) {
+    if (selectedId.value !== target) return
+    // 读取失败时保持空表单，不能拿上一个人格的正文去保存。
+    clearPromptForm()
     error.value = String(caught?.message ?? '无法读取人格正文')
   } finally {
-    loadingPrompt.value = false
+    if (selectedId.value === target) loadingPrompt.value = false
   }
 }
 
@@ -148,7 +169,8 @@ async function reloadSelected() {
 }
 
 async function saveSelected(activate: boolean) {
-  if (!selected.value || !config.value || saving.value) return
+  if (!selected.value || !config.value || saving.value || !promptReady.value) return
+  const targetId = selectedId.value
   const trimmedName = editName.value.trim()
   if (!trimmedName) {
     error.value = '请填写人格名称。'
@@ -159,7 +181,7 @@ async function saveSelected(activate: boolean) {
   notice.value = ''
   try {
     const result = await post<any>('/api/persona/config', {
-      id: selected.value.id,
+      id: targetId,
       name: trimmedName,
       model: editModel.value || null,
       prompt: prompt.value,
@@ -167,6 +189,7 @@ async function saveSelected(activate: boolean) {
       configRevision: configRevision.value || config.value.revision,
       activate,
     })
+    if (selectedId.value !== targetId) return
     if (result?.config) {
       config.value = result.config
       configRevision.value = String(result.config.revision ?? '')
@@ -346,6 +369,7 @@ onMounted(async () => {
         </CardHeader>
         <CardContent class="grid gap-4">
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
+          <p v-else-if="selected && !promptReady" class="text-xs text-muted-foreground">尚未读取到所选人格的正文，保存暂不可用；请点击「重新读取」。</p>
           <template v-else-if="selected">
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div class="grid gap-1.5">
@@ -392,12 +416,12 @@ onMounted(async () => {
             </Button>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" :disabled="saving || !dirty" @click="saveSelected(false)">
+            <Button variant="outline" size="sm" :disabled="saving || !dirty || !promptReady" @click="saveSelected(false)">
               <Icon name="check" />{{ saving ? '保存中…' : '保存' }}
             </Button>
             <Button
               size="sm"
-              :disabled="saving || (!dirty && selected.id === activePersona)"
+              :disabled="saving || !promptReady || (!dirty && selected.id === activePersona)"
               @click="saveSelected(true)"
             >
               <Icon name="spark" />{{ selected.id === activePersona ? '保存并保持启用' : '保存并启用' }}

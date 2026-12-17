@@ -29,6 +29,9 @@ export interface PendingRound {
 
 export type PendingRounds = Record<string, PendingRound[]>
 
+/** 进程内共享的草稿表：离开对话页再回来仍能恢复未发送的文字与图片。 */
+export const sessionDrafts = new Map<string, Draft>()
+
 /** 保存某个会话的草稿；草稿为空时删除，避免切换回来还留着旧内容。 */
 export function stashDraft(drafts: Map<string, Draft>, sessionId: string, draft: Draft): void {
   if (!sessionId) return
