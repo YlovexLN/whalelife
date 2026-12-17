@@ -19,6 +19,10 @@ export const typeLabels: Record<string, string> = {
   custom: "自定义",
 }
 
+export function typeLabel(type: string) {
+  return typeLabels[type] ?? type
+}
+
 export const roleLabels: Record<string, string> = {
   chat: "对话模型",
   embedding: "向量模型",
@@ -30,6 +34,63 @@ export const roleLabels: Record<string, string> = {
 
 // 主干 validProtocol 只要求小写字母开头；这里给出常见取值供选择，仍允许自定义。
 export const PROTOCOLS = ["openai-compatible", "dashscope"] as const
+
+export const REASONING_EFFORT_LEVELS = [
+  { value: "minimal", label: "极低" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "xhigh", label: "更高" },
+  { value: "max", label: "最高" },
+] as const
+
+export const DEEPSEEK_REASONING_EFFORT_LEVELS = [
+  { value: "low", label: "低" },
+  { value: "high", label: "高" },
+  { value: "max", label: "最高" },
+] as const
+
+export interface ReasoningCompatibility {
+  response_field?: string
+  request_field?: string
+  fill_missing?: boolean
+}
+
+export interface PluginModelPreset {
+  id: string
+  owner: string
+  label: string
+  types: string[]
+  protocol: string
+  baseUrl: string
+  mark?: string
+  note?: string
+}
+
+export function normalizeReasoningCompatibility(value: unknown): ReasoningCompatibility | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const source = value as Record<string, unknown>
+  const next: ReasoningCompatibility = {}
+  if (typeof source.response_field === "string" && source.response_field.trim())
+    next.response_field = source.response_field.trim()
+  if (typeof source.request_field === "string" && source.request_field.trim())
+    next.request_field = source.request_field.trim()
+  if (source.fill_missing === true) next.fill_missing = true
+  return Object.keys(next).length ? next : null
+}
+
+export function reasoningCompatibilitySummary(value: unknown): string {
+  const mapping = normalizeReasoningCompatibility(value)
+  if (!mapping) return "未配置（使用默认思考字段识别）"
+  const parts: string[] = []
+  if (mapping.response_field || mapping.request_field) {
+    parts.push(
+      "读取 " + (mapping.response_field || "默认字段") + " → 回传 " + (mapping.request_field || "reasoning_content"),
+    )
+  }
+  if (mapping.fill_missing) parts.push("缺失补空已开启")
+  return parts.join("；")
+}
 
 export interface ProviderDraft {
   id: string
@@ -55,7 +116,7 @@ export interface ModelDraft {
   dimensions: number | null
   context_window: number | null
   reasoning_language?: string | null
-  reasoning_compatibility?: unknown
+  reasoning_compatibility?: ReasoningCompatibility | null
   configuration_error?: string | null
 }
 
@@ -145,21 +206,27 @@ export function savePayload(
       ...(provider.api_key ? { api_key: provider.api_key } : {}),
       ...(provider.clear_key ? { clear_key: true } : {}),
     })),
-    models: models.map((model) => ({
-      id: model.id,
-      name: model.name,
-      provider: model.provider,
-      model: model.model,
-      type: model.type,
-      enabled: model.enabled,
-      parameters: model.parameters ?? {},
-      dimensions: model.dimensions ?? null,
-      context_window: model.context_window ?? null,
-      ...(model.reasoning_language != null ? { reasoning_language: model.reasoning_language } : {}),
-      ...(model.reasoning_compatibility != null
-        ? { reasoning_compatibility: model.reasoning_compatibility }
-        : {}),
-    })),
+    models: models.map((model) => {
+      const language =
+        typeof model.reasoning_language === "string" && model.reasoning_language.trim()
+          ? model.reasoning_language.trim()
+          : null
+      const compatibility = normalizeReasoningCompatibility(model.reasoning_compatibility)
+      return {
+        id: model.id,
+        name: model.name,
+        provider: model.provider,
+        model: model.model,
+        type: model.type,
+        enabled: model.enabled,
+        parameters: model.parameters ?? {},
+        dimensions: model.dimensions ?? null,
+        context_window: model.context_window ?? null,
+        // 显式传 null 以便清除主干里原有配置，避免 readModel 在 undefined 时沿用旧值。
+        reasoning_language: language,
+        reasoning_compatibility: compatibility,
+      }
+    }),
     bindings,
     personaModels,
   }

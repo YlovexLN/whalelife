@@ -1,3 +1,8 @@
+<!--
+  Copyright (c) 2026 iinukami and contributors.
+  SPDX-License-Identifier: AGPL-3.0-only
+  Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
 <script setup lang="ts">
 // reka-ui 依赖 VNode/Slot 机制，按规范 1.2 保持 VDOM 模式（不加 vapor）。
 import { SwitchRoot, SwitchThumb } from 'reka-ui'

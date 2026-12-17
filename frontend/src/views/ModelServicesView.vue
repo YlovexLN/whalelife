@@ -26,14 +26,26 @@ import { api, post } from '@/lib/api'
 import {
   MODEL_TYPES,
   PROTOCOLS,
+  DEEPSEEK_REASONING_EFFORT_LEVELS,
+  REASONING_EFFORT_LEVELS,
   clearReferences,
   emptyModel,
   emptyProvider,
+  normalizeReasoningCompatibility,
   personaDraft,
+  reasoningCompatibilitySummary,
   savePayload,
   typeLabels,
 } from '@/lib/model-config'
-import type { ConfigSnapshot, ModelDraft, ProviderDraft } from '@/lib/model-config'
+import type {
+  ConfigSnapshot,
+  ModelDraft,
+  PluginModelPreset,
+  ProviderDraft,
+  ReasoningCompatibility,
+} from '@/lib/model-config'
+
+const emit = defineEmits<{ (event: 'refresh'): void }>()
 
 type ProviderRow = ProviderDraft & {
   uiKey: string
@@ -55,11 +67,17 @@ type CompatResult = {
   response_field?: string
   request_field?: string
   stage?: string
+  compatibility?: ReasoningCompatibility | null
+  applied?: boolean
 }
 
 const config = ref<ConfigSnapshot | null>(null)
 const providers = ref<ProviderRow[]>([])
 const models = ref<ModelRow[]>([])
+const presets = ref<PluginModelPreset[]>([])
+const selectedPresetKey = ref('')
+const providerPresetSelectKey = ref('')
+const appliedPresetNotice = ref('')
 const bindings = ref<Record<string, string | null>>({})
 const personaModels = ref<Record<string, string | null>>({})
 const baseline = ref('')
@@ -151,7 +169,7 @@ function copyModel(source: ModelDraft, uiKey: string, saved = true): ModelRow {
     context_window: source.context_window ?? null,
     ...(source.reasoning_language != null ? { reasoning_language: source.reasoning_language } : {}),
     ...(source.reasoning_compatibility != null
-      ? { reasoning_compatibility: cloneJson(source.reasoning_compatibility) }
+      ? { reasoning_compatibility: normalizeReasoningCompatibility(source.reasoning_compatibility) }
       : {}),
     ...(source.configuration_error != null ? { configuration_error: source.configuration_error } : {}),
   }
@@ -193,8 +211,11 @@ function canonicalModel(model: ModelDraft) {
     parameters: model.parameters ?? {},
     dimensions: model.dimensions ?? null,
     context_window: model.context_window ?? null,
-    reasoning_language: model.reasoning_language ?? null,
-    reasoning_compatibility: model.reasoning_compatibility ?? null,
+    reasoning_language:
+      typeof model.reasoning_language === 'string' && model.reasoning_language.trim()
+        ? model.reasoning_language.trim()
+        : null,
+    reasoning_compatibility: normalizeReasoningCompatibility(model.reasoning_compatibility),
   }
 }
 
@@ -223,6 +244,7 @@ function clearProviderEditorState() {
   editingProviderKey.value = ''
   editingProviderSnapshot.value = null
   editingProviderRemoveOnCancel.value = false
+  providerPresetSelectKey.value = ''
 }
 
 function clearModelEditorState() {
@@ -268,9 +290,24 @@ async function load() {
   error.value = ''
   notice.value = ''
   try {
-    const data = await api<ConfigSnapshot>('/api/model-config')
+    const [data, presetResponse] = await Promise.all([
+      api<ConfigSnapshot>('/api/model-config'),
+      api<{ presets?: PluginModelPreset[] }>('/api/model-config/presets').catch(() => ({ presets: [] })),
+    ])
     if (seq !== loadSeq) return
     applySnapshot(data)
+    presets.value = Array.isArray(presetResponse?.presets)
+      ? presetResponse.presets.filter(
+          (item): item is PluginModelPreset =>
+            !!item &&
+            typeof item.id === 'string' &&
+            typeof item.label === 'string' &&
+            typeof item.protocol === 'string' &&
+            typeof item.baseUrl === 'string',
+        )
+      : []
+    selectedPresetKey.value = ''
+    appliedPresetNotice.value = ''
   } catch (caught: any) {
     if (seq !== loadSeq) return
     error.value = String(caught?.message ?? '无法读取模型配置')
@@ -410,6 +447,19 @@ function modelFormProblem(model: ModelRow) {
     return '上下文窗口必须为空或 1–10000000 的整数'
   if (!model.parameters || typeof model.parameters !== 'object' || Array.isArray(model.parameters))
     return '模型参数必须是 JSON 对象'
+  const provider = providerForModel(model)
+  const language =
+    typeof model.reasoning_language === 'string' ? model.reasoning_language.trim() : ''
+  if (language) {
+    if (language !== 'zh') return '思考语言当前仅支持留空（跟随模型）或 zh（优先中文）'
+    if (model.type !== 'chat' || provider?.protocol !== 'openai-compatible')
+      return '思考语言仅适用于 OpenAI 兼容协议的对话模型'
+  }
+  if (
+    normalizeReasoningCompatibility(model.reasoning_compatibility) &&
+    (model.type !== 'chat' || provider?.protocol !== 'openai-compatible')
+  )
+    return '思考字段兼容设置仅适用于 OpenAI 兼容协议的对话模型'
   return ''
 }
 
@@ -464,10 +514,11 @@ function modelDraftPayload(model: ModelRow) {
     parameters: model.parameters ?? {},
     dimensions: model.dimensions ?? null,
     context_window: model.context_window ?? null,
-    ...(model.reasoning_language != null ? { reasoning_language: model.reasoning_language } : {}),
-    ...(model.reasoning_compatibility != null
-      ? { reasoning_compatibility: model.reasoning_compatibility }
-      : {}),
+    reasoning_language:
+      typeof model.reasoning_language === 'string' && model.reasoning_language.trim()
+        ? model.reasoning_language.trim()
+        : null,
+    reasoning_compatibility: normalizeReasoningCompatibility(model.reasoning_compatibility),
   }
 }
 
@@ -596,6 +647,13 @@ function setProviderId(provider: ProviderRow, value: string) {
 
 function setProviderProtocol(provider: ProviderRow, value: string) {
   provider.protocol = value
+  if (value !== 'openai-compatible') {
+    for (const model of models.value) {
+      if (model.provider !== provider.id) continue
+      model.reasoning_language = null
+      model.reasoning_compatibility = null
+    }
+  }
   delete providerErrors.value[provider.uiKey]
 }
 
@@ -629,6 +687,110 @@ function setProviderClearKey(provider: ProviderRow, checked: boolean) {
   provider.clear_key = checked
   if (checked) provider.api_key = ''
   delete providerErrors.value[provider.uiKey]
+}
+
+function presetKey(preset: PluginModelPreset) {
+  return (preset.owner ?? '') + '::' + preset.id
+}
+
+function presetLabel(preset: PluginModelPreset) {
+  const typesText = Array.isArray(preset.types)
+    ? preset.types.map((type) => typeLabels[type] ?? type).join('/')
+    : ''
+  return (
+    preset.label +
+    (preset.owner ? ' · ' + preset.owner : '') +
+    (typesText ? '（' + typesText + '）' : '')
+  )
+}
+
+function fillProviderFromPreset(provider: ProviderRow, key: string) {
+  providerPresetSelectKey.value = key
+  if (!key || saving.value) return
+  const preset = presets.value.find((item) => presetKey(item) === key)
+  if (!preset) return
+  provider.name = preset.label
+  provider.protocol = preset.protocol
+  provider.base_url = preset.baseUrl
+  if (preset.protocol !== 'openai-compatible') {
+    for (const model of models.value) {
+      if (model.provider !== provider.id) continue
+      model.reasoning_language = null
+      model.reasoning_compatibility = null
+    }
+  }
+  delete providerErrors.value[provider.uiKey]
+  appliedPresetNotice.value =
+    '已从插件 ' +
+    (preset.owner || '未知插件') +
+    ' 预设填充连接「' +
+    preset.label +
+    '」；请核对 API 地址并填写密钥。' +
+    (preset.note ? ' 说明：' + preset.note : '')
+  notice.value = appliedPresetNotice.value
+  providerPresetSelectKey.value = ''
+}
+
+function applyPresetAsNewDraft(key: string) {
+  selectedPresetKey.value = key
+  if (!key || saving.value) return
+  const preset = presets.value.find((item) => presetKey(item) === key)
+  if (!preset) return
+  const baseProvider = emptyProvider(providers.value)
+  const providerUiKey = nextKey()
+  const providerRow: ProviderRow = {
+    uiKey: providerUiKey,
+    saved: false,
+    id: baseProvider.id,
+    name: preset.label,
+    protocol: preset.protocol,
+    base_url: preset.baseUrl,
+    enabled: true,
+    timeout_seconds: baseProvider.timeout_seconds,
+    proxy_url: '',
+    has_key: false,
+    api_key: '',
+    clear_key: false,
+  }
+  providers.value.push(providerRow)
+  const createdProvider = providers.value.find((item) => item.uiKey === providerUiKey)
+  if (createdProvider) {
+    editingProviderKey.value = createdProvider.uiKey
+    editingProviderSnapshot.value = cloneProviderRow(createdProvider)
+    editingProviderRemoveOnCancel.value = true
+    deleteProviderKey.value = ''
+    delete providerErrors.value[createdProvider.uiKey]
+  }
+  const presetType =
+    Array.isArray(preset.types) && preset.types.length && isModelType(preset.types[0])
+      ? preset.types[0]
+      : 'chat'
+  const baseModel = emptyModel(models.value, providerRow.id)
+  const modelUiKey = nextKey()
+  models.value.push({
+    uiKey: modelUiKey,
+    saved: false,
+    id: baseModel.id,
+    name: preset.label + ' ' + (typeLabels[presetType] ?? presetType),
+    provider: providerRow.id,
+    model: '',
+    type: presetType,
+    enabled: true,
+    parameters: {},
+    dimensions: null,
+    context_window: null,
+  })
+  const createdModel = models.value.find((item) => item.uiKey === modelUiKey)
+  if (createdModel) openModelEditor(createdModel, true)
+  appliedPresetNotice.value =
+    '已根据插件 ' +
+    (preset.owner || '未知插件') +
+    ' 预设创建连接与模型草稿「' +
+    preset.label +
+    '」，请核对地址、填写密钥与模型标识后保存。' +
+    (preset.note ? ' 说明：' + preset.note : '')
+  notice.value = appliedPresetNotice.value
+  selectedPresetKey.value = ''
 }
 
 // ---------- 模型操作 ----------
@@ -755,6 +917,11 @@ function setModelIdentifier(model: ModelRow, value: string) {
 
 function setModelProvider(model: ModelRow, value: string) {
   model.provider = value
+  const nextProvider = providers.value.find((provider) => provider.id === value)
+  if (nextProvider && nextProvider.protocol !== 'openai-compatible') {
+    model.reasoning_language = null
+    model.reasoning_compatibility = null
+  }
   if (modelFilter.value) modelFilter.value = ''
   if (editingModelKey.value === model.uiKey) {
     modelList.value = null
@@ -774,8 +941,8 @@ function setModelType(model: ModelRow, value: string) {
   }
   if (value !== 'chat') {
     model.context_window = null
-    model.reasoning_language = undefined
-    model.reasoning_compatibility = undefined
+    model.reasoning_language = null
+    model.reasoning_compatibility = null
     if (editingModelKey.value === model.uiKey) {
       modelContextText.value = ''
       modelContextError.value = ''
@@ -840,6 +1007,101 @@ function onContextInput(model: ModelRow, raw: string) {
   }
   model.context_window = value
   modelContextError.value = ''
+}
+
+function reasoningEffortLevels(model: ModelRow) {
+  const provider = providerForModel(model)
+  let isDeepSeek = false
+  if (provider?.base_url) {
+    try {
+      isDeepSeek = new URL(provider.base_url).hostname.toLowerCase() === 'api.deepseek.com'
+    } catch {
+      isDeepSeek = false
+    }
+  }
+  return isDeepSeek ? DEEPSEEK_REASONING_EFFORT_LEVELS : REASONING_EFFORT_LEVELS
+}
+
+function reasoningEffortValue(model: ModelRow): string {
+  const parameters = model.parameters
+  if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) return ''
+  if (!Object.prototype.hasOwnProperty.call(parameters, 'reasoning_effort')) return ''
+  const raw = parameters.reasoning_effort
+  const levels = reasoningEffortLevels(model)
+  if (typeof raw === 'string' && levels.some((item) => item.value === raw)) return raw
+  return 'custom'
+}
+
+function reasoningEffortNote(model: ModelRow): string {
+  if (editingModelKey.value === model.uiKey && modelParamsError.value)
+    return '下方模型参数 JSON 存在语法错误，请先修正后再调整思考等级。'
+  const parameters = model.parameters as Record<string, any>
+  if (parameters?.thinking && typeof parameters.thinking === 'object' && parameters.thinking.type === 'disabled')
+    return '模型参数中已设置 thinking.type = "disabled"，调整等级不会自动开启思考。'
+  if (reasoningEffortValue(model) === 'custom')
+    return 'JSON 中已包含自定义 reasoning_effort，主动选择其他档位才会覆盖。'
+  return '默认不指定等级，由服务决定；同步写入下方 parameters.reasoning_effort，留空将移除该键。'
+}
+
+function setModelReasoningEffort(model: ModelRow, value: string) {
+  if (value === 'custom') return
+  if (editingModelKey.value === model.uiKey && modelParamsError.value) {
+    modelFormErrors.value[model.uiKey] = '请先修正下方模型参数 JSON 错误，再调整思考等级'
+    return
+  }
+  const base =
+    model.parameters && typeof model.parameters === 'object' && !Array.isArray(model.parameters)
+      ? cloneJson(model.parameters)
+      : {}
+  if (value) base.reasoning_effort = value
+  else delete base.reasoning_effort
+  model.parameters = base
+  if (editingModelKey.value === model.uiKey) {
+    modelParamsText.value = JSON.stringify(base, null, 2)
+    modelParamsError.value = ''
+  }
+  delete modelFormErrors.value[model.uiKey]
+}
+
+function modelReasoningLanguageValue(model: ModelRow): string {
+  return typeof model.reasoning_language === 'string' ? model.reasoning_language : ''
+}
+
+function setModelReasoningLanguage(model: ModelRow, value: string) {
+  const trimmed = value.trim()
+  model.reasoning_language = trimmed ? trimmed : null
+  delete modelFormErrors.value[model.uiKey]
+}
+
+function setModelCompatFillMissing(model: ModelRow, checked: boolean) {
+  const current = normalizeReasoningCompatibility(model.reasoning_compatibility) ?? {}
+  const next: ReasoningCompatibility = { ...current }
+  if (checked) next.fill_missing = true
+  else delete next.fill_missing
+  model.reasoning_compatibility = normalizeReasoningCompatibility(next)
+  delete modelFormErrors.value[model.uiKey]
+}
+
+function applyCompatResult(model: ModelRow, result: CompatResult) {
+  const mapping = normalizeReasoningCompatibility(result.compatibility)
+  if (!result.verified || !mapping) return
+  const existing = normalizeReasoningCompatibility(model.reasoning_compatibility)
+  model.reasoning_compatibility = normalizeReasoningCompatibility({
+    ...(existing?.fill_missing ? { fill_missing: true } : {}),
+    ...(mapping.response_field ? { response_field: mapping.response_field } : {}),
+    ...(mapping.request_field ? { request_field: mapping.request_field } : {}),
+  })
+  result.applied = true
+  delete modelFormErrors.value[model.uiKey]
+  notice.value = '已将兼容性探测结果写入当前模型草稿，请点击「保存配置」落盘生效。'
+}
+
+function clearModelCompatibility(model: ModelRow) {
+  model.reasoning_compatibility = null
+  const latest = compatResults.value[model.uiKey]
+  if (latest) latest.applied = false
+  delete modelFormErrors.value[model.uiKey]
+  notice.value = '已清除当前模型的思考字段兼容性草稿，保存配置后生效。'
 }
 
 function currentModelTextProblem() {
@@ -1013,7 +1275,7 @@ async function probeCompatibility(model: ModelRow) {
     const verified = raw?.verified === true
     const usage = raw?.usage ?? {}
     const diagnostic = raw?.diagnostic ?? {}
-    const compatibility = raw?.compatibility ?? {}
+    const compatibility = normalizeReasoningCompatibility(raw?.compatibility)
     const result: CompatResult = {
       verified,
       message: String(raw?.message ?? (verified ? '兼容性探测通过' : '兼容性探测未通过')),
@@ -1026,6 +1288,17 @@ async function probeCompatibility(model: ModelRow) {
     if (typeof compatibility?.request_field === 'string')
       result.request_field = compatibility.request_field
     if (typeof diagnostic?.stage === 'string') result.stage = diagnostic.stage
+    if (verified && compatibility) {
+      result.compatibility = compatibility
+      const existing = normalizeReasoningCompatibility(model.reasoning_compatibility)
+      model.reasoning_compatibility = normalizeReasoningCompatibility({
+        ...(existing?.fill_missing ? { fill_missing: true } : {}),
+        ...(compatibility.response_field ? { response_field: compatibility.response_field } : {}),
+        ...(compatibility.request_field ? { request_field: compatibility.request_field } : {}),
+      })
+      result.applied = true
+      notice.value = '兼容性探测通过，已自动填入当前模型草稿，请点击「保存配置」落盘。'
+    }
     compatResults.value[key] = result
   } catch (caught: any) {
     compatResults.value[key] = {
@@ -1101,6 +1374,7 @@ async function save() {
     const updated = await post<ConfigSnapshot>('/api/model-config', payload)
     applySnapshot(updated)
     notice.value = '配置已保存，将用于下一次请求。'
+    emit('refresh')
   } catch (caught: any) {
     if (caught?.status === 409) error.value = '配置已被其他窗口修改，请刷新后重试'
     else error.value = String(caught?.message ?? '保存失败')
@@ -1143,9 +1417,24 @@ onMounted(load)
             连接描述服务地址、协议与密钥；删除连接前需先移除引用它的模型。
           </p>
         </div>
-        <Button size="sm" variant="outline" :disabled="saving || loading" @click="addProvider">
-          <Icon name="plus" />新增连接
-        </Button>
+        <div class="flex flex-wrap items-center gap-2">
+          <div v-if="presets.length" class="w-full sm:w-64">
+            <Select
+              aria-label="从插件预设新建草稿"
+              :model-value="selectedPresetKey"
+              :disabled="saving || loading"
+              @update:model-value="applyPresetAsNewDraft($event)"
+            >
+              <option value="">从插件预设新建连接…</option>
+              <option v-for="preset in presets" :key="presetKey(preset)" :value="presetKey(preset)">
+                {{ presetLabel(preset) }}
+              </option>
+            </Select>
+          </div>
+          <Button size="sm" variant="outline" :disabled="saving || loading" @click="addProvider">
+            <Icon name="plus" />新增连接
+          </Button>
+        </div>
       </div>
 
       <div v-if="providers.length" class="grid grid-cols-1 gap-4 @xl:grid-cols-2">
@@ -1190,6 +1479,32 @@ onMounted(load)
 
           <CardContent class="flex flex-col gap-3">
             <template v-if="editingProviderKey === provider.uiKey">
+              <div
+                v-if="presets.length"
+                class="rounded-lg border border-border bg-muted/40 p-3"
+              >
+                <Field
+                  label="从插件预设填充"
+                  :for="'provider-preset-' + provider.uiKey"
+                  hint="选择插件提供的公开服务地址与协议；填充后仍可手动调整，密钥需自行填写。"
+                >
+                  <Select
+                    :id="'provider-preset-' + provider.uiKey"
+                    :model-value="providerPresetSelectKey"
+                    :disabled="saving"
+                    @update:model-value="fillProviderFromPreset(provider, $event)"
+                  >
+                    <option value="">选择插件预设快速填入…</option>
+                    <option
+                      v-for="preset in presets"
+                      :key="presetKey(preset)"
+                      :value="presetKey(preset)"
+                    >
+                      {{ presetLabel(preset) }} · {{ preset.baseUrl }}
+                    </option>
+                  </Select>
+                </Field>
+              </div>
               <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <Field label="名称" required :for="'provider-name-' + provider.uiKey">
                   <Input
@@ -1645,6 +1960,91 @@ onMounted(load)
                     class="text-[11px] leading-normal text-destructive break-all"
                   >{{ modelContextError }}</p>
                 </Field>
+                <Field
+                  v-if="model.type === 'chat'"
+                  label="思考语言"
+                  :for="'model-reasoning-lang-' + model.uiKey"
+                  hint="选择「优先中文」后会在提示中建议模型用中文思考，最终回复仍按人格与用户要求生成；留空不设（跟随模型）。"
+                >
+                  <Select
+                    :id="'model-reasoning-lang-' + model.uiKey"
+                    :model-value="modelReasoningLanguageValue(model)"
+                    :disabled="saving || providerForModel(model)?.protocol !== 'openai-compatible'"
+                    @update:model-value="setModelReasoningLanguage(model, $event)"
+                  >
+                    <option value="">跟随模型（不设）</option>
+                    <option value="zh">优先中文（zh）</option>
+                    <option
+                      v-if="modelReasoningLanguageValue(model) && modelReasoningLanguageValue(model) !== 'zh'"
+                      :value="modelReasoningLanguageValue(model)"
+                    >
+                      自定义（{{ modelReasoningLanguageValue(model) }}）
+                    </option>
+                  </Select>
+                </Field>
+                <Field
+                  v-if="model.type === 'chat'"
+                  label="思考强度 / 等级"
+                  :for="'model-reasoning-effort-' + model.uiKey"
+                  :hint="reasoningEffortNote(model)"
+                >
+                  <Select
+                    :id="'model-reasoning-effort-' + model.uiKey"
+                    :model-value="reasoningEffortValue(model)"
+                    :disabled="saving || !!modelParamsError || providerForModel(model)?.protocol !== 'openai-compatible'"
+                    @update:model-value="setModelReasoningEffort(model, $event)"
+                  >
+                    <option value="">默认（不指定）</option>
+                    <option
+                      v-for="item in reasoningEffortLevels(model)"
+                      :key="item.value"
+                      :value="item.value"
+                    >
+                      {{ item.label }}（{{ item.value }}）
+                    </option>
+                    <option v-if="reasoningEffortValue(model) === 'custom'" value="custom">
+                      自定义（保留现有 JSON 参数）
+                    </option>
+                  </Select>
+                </Field>
+                <div
+                  v-if="canProbeCompatibility(model)"
+                  class="flex flex-col gap-2 rounded-lg border border-border bg-muted/40 p-3 md:col-span-2"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="min-w-0">
+                      <p class="text-[13px] font-medium">思考字段兼容性（草稿）</p>
+                      <p class="mt-0.5 break-all font-mono text-[11px] leading-normal text-muted-foreground">
+                        {{ reasoningCompatibilitySummary(model.reasoning_compatibility) }}
+                      </p>
+                    </div>
+                    <Button
+                      v-if="normalizeReasoningCompatibility(model.reasoning_compatibility)"
+                      variant="ghost"
+                      size="sm"
+                      class="text-destructive hover:text-destructive"
+                      :disabled="saving"
+                      @click="clearModelCompatibility(model)"
+                    >清除已保存兼容性</Button>
+                  </div>
+                  <div class="flex items-center justify-between gap-4 border-t border-border/70 pt-2">
+                    <div class="min-w-0">
+                      <label
+                        :for="'model-compat-fill-' + model.uiKey"
+                        class="text-xs font-medium"
+                      >缺失思考字段补空（实验性）</label>
+                      <p class="text-[11px] leading-normal text-muted-foreground">
+                        仅在接口未返回思考内容且工具续轮报错时考虑开启；保存配置后生效。
+                      </p>
+                    </div>
+                    <Checkbox
+                      :id="'model-compat-fill-' + model.uiKey"
+                      :model-value="normalizeReasoningCompatibility(model.reasoning_compatibility)?.fill_missing === true"
+                      :disabled="saving"
+                      @update:model-value="setModelCompatFillMissing(model, $event)"
+                    />
+                  </div>
+                </div>
                 <div class="md:col-span-2">
                   <Field
                     label="模型参数（JSON）"
@@ -1681,8 +2081,22 @@ onMounted(load)
                 <span v-if="model.context_window != null">
                   上下文 {{ model.context_window }} token
                 </span>
+                <span v-if="model.reasoning_language">
+                  思考语言 {{ model.reasoning_language === 'zh' ? '优先中文' : model.reasoning_language }}
+                </span>
+                <span v-if="model.type === 'chat' && reasoningEffortValue(model)">
+                  思考等级 {{ reasoningEffortValue(model) === 'custom' ? '自定义' : reasoningEffortValue(model) }}
+                </span>
+                <span
+                  v-if="normalizeReasoningCompatibility(model.reasoning_compatibility)"
+                  class="break-all font-mono"
+                >
+                  兼容：{{ reasoningCompatibilitySummary(model.reasoning_compatibility) }}
+                </span>
                 <span v-if="parameterCount(model)">参数 {{ parameterCount(model) }} 项</span>
-                <span v-if="model.dimensions == null && model.context_window == null && !parameterCount(model)">
+                <span
+                  v-if="model.dimensions == null && model.context_window == null && !model.reasoning_language && !normalizeReasoningCompatibility(model.reasoning_compatibility) && !parameterCount(model)"
+                >
                   未设置附加参数
                 </span>
               </div>
@@ -1748,6 +2162,28 @@ onMounted(load)
                 读取 {{ compatResults[model.uiKey].response_field || "—" }} → 回传
                 {{ compatResults[model.uiKey].request_field || "—" }}
               </span>
+              <div
+                v-if="compatResults[model.uiKey].verified && compatResults[model.uiKey].compatibility"
+                class="mt-2 flex flex-wrap items-center gap-2"
+              >
+                <Badge v-if="compatResults[model.uiKey].applied" variant="success">
+                  已写入当前草稿（待保存）
+                </Badge>
+                <Button
+                  v-else
+                  variant="outline"
+                  size="sm"
+                  :disabled="saving"
+                  @click="applyCompatResult(model, compatResults[model.uiKey])"
+                >应用探测结果</Button>
+                <Button
+                  v-if="normalizeReasoningCompatibility(model.reasoning_compatibility)"
+                  variant="ghost"
+                  size="sm"
+                  :disabled="saving"
+                  @click="clearModelCompatibility(model)"
+                >清除已保存兼容性</Button>
+              </div>
             </Alert>
             <ConfirmBar
               v-if="deleteModelKey === model.uiKey"

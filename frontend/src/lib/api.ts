@@ -12,6 +12,19 @@ export class ApiError extends Error {
   }
 }
 
+type UnauthorizedListener = () => void
+const unauthorizedListeners = new Set<UnauthorizedListener>()
+
+/** 注册全局 401 监听：任意子视图收到未登录响应时由顶层统一切回登录页。 */
+export function onUnauthorized(listener: UnauthorizedListener) {
+  unauthorizedListeners.add(listener)
+  return () => { unauthorizedListeners.delete(listener) }
+}
+
+export function notifyUnauthorized() {
+  for (const listener of unauthorizedListeners) listener()
+}
+
 /** 统一请求封装：始终同源带 Cookie，错误统一抛 ApiError。 */
 export async function api<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
@@ -32,6 +45,7 @@ export async function api<T = unknown>(path: string, init: RequestInit = {}): Pr
     }
   }
   if (!response.ok) {
+    if (response.status === 401 && path !== '/api/login') notifyUnauthorized()
     const message = (data && data.error) || response.statusText || "请求失败"
     throw new ApiError(response.status, String(message))
   }

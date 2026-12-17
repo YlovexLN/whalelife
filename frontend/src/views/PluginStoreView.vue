@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -18,6 +18,9 @@ import ConfirmBar from '@/components/ui/ConfirmBar.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import { api, post } from '@/lib/api'
+import { marketTarget } from '@/lib/router'
+
+const emit = defineEmits<{ (event: 'refresh'): void }>()
 
 // 接口字段按源码核实：core/web.ts 路由 + core/official-plugins.ts 的 plan()/list()/apply()，
 // core/community-packages.ts 的 list()/preview()，core/plugin-updates.ts 的 Notice。
@@ -31,6 +34,7 @@ type CatalogEntry = {
   installation?: string
   feedback?: string
   dependencies?: string[]
+  icon?: string
   stars?: number
   collected?: string
 }
@@ -103,6 +107,7 @@ type Row = {
   reason: string
   planKey: string
   hasPlan: boolean
+  iconUrl: string
   update: UpdateNotice | null
   officialBuild: boolean
 }
@@ -139,6 +144,42 @@ const officialError = ref('')
 const communityError = ref('')
 const manageError = ref('')
 const updatesError = ref('')
+const brokenIcons = ref<Record<string, boolean>>({})
+const highlightedKey = ref('')
+const missingTarget = ref('')
+
+// 与 core/ui/community-icons.js + market/assets/catalog-validation.js 对齐：
+// 只接受合法的 SHA-256 社区图标路径（assets/community-icons/<sha>.png、/market/assets/community-icons/<sha>.png 或白名单 HTTPS）。
+const REVIEWED_ICON_RE = /^(?:\/?market\/)?assets\/community-icons\/([0-9a-f]{64})\.png$/
+const SAFE_ICON_ORIGIN = 'https://raw.githubusercontent.com'
+const SAFE_ICON_PATH_RE = /^\/iinukami\/whalelife\/main\/market\/assets\/community-icons\/([0-9a-f]{64})\.png$/
+
+function safeCommunityIconUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  const rel = REVIEWED_ICON_RE.exec(trimmed)
+  if (rel) return '/api/market-icons/' + rel[1] + '.png'
+  try {
+    const url = new URL(trimmed)
+    if (url.origin === SAFE_ICON_ORIGIN && !url.search && !url.hash) {
+      const match = SAFE_ICON_PATH_RE.exec(url.pathname)
+      if (match) return '/api/market-icons/' + match[1] + '.png'
+    }
+  } catch {
+    return ''
+  }
+  return ''
+}
+
+function rowIconUrl(row: Row): string {
+  if (!row.iconUrl || brokenIcons.value[row.iconUrl]) return ''
+  return row.iconUrl
+}
+
+function markIconBroken(url: string) {
+  if (!url || brokenIcons.value[url]) return
+  brokenIcons.value = { ...brokenIcons.value, [url]: true }
+}
 
 function text(value: unknown) {
   return typeof value === 'string' ? value : ''
@@ -326,6 +367,7 @@ function makeRow(source: Source, entry: CatalogEntry | null, plan: Plan | null, 
     reason: text(plan?.reason),
     planKey: text(plan?.planKey),
     hasPlan: plan !== null,
+    iconUrl: source === 'community' ? safeCommunityIconUrl(entry?.icon) : '',
     update: updateFor(source, id, runtimeId),
     officialBuild: source === 'official' || isOfficialBuild(runtimeId),
   }
@@ -643,6 +685,7 @@ async function applyPending() {
     }
     pending.value = null
     const message = text(result?.message) || '操作已完成。'
+    emit('refresh')
     await load()
     // load() 会清空提示，成功文案要在重新读取之后写回。
     notice.value = message
@@ -654,7 +697,50 @@ async function applyPending() {
   }
 }
 
-onMounted(load)
+function findTargetRow(target: string): { tab: 'official' | 'community' | 'installed'; row: Row } | null {
+  if (!target) return null
+  const officialMatch = officialRows.value.find((row) => row.id === target || row.runtimeId === target)
+  if (officialMatch) return { tab: 'official', row: officialMatch }
+  const communityMatch = communityRows.value.find((row) => row.id === target || row.runtimeId === target)
+  if (communityMatch) return { tab: 'community', row: communityMatch }
+  const installedMatch = installedRows.value.find((row) => row.id === target || row.runtimeId === target)
+  if (installedMatch) return { tab: 'installed', row: installedMatch }
+  return null
+}
+
+async function focusMarketTarget() {
+  const target = marketTarget.value
+  if (!target) {
+    highlightedKey.value = ''
+    missingTarget.value = ''
+    return
+  }
+  if (loading.value) return
+  const matched = findTargetRow(target)
+  if (!matched) {
+    highlightedKey.value = ''
+    missingTarget.value = target
+    return
+  }
+  missingTarget.value = ''
+  view.value = matched.tab
+  if (query.value.trim()) query.value = ''
+  highlightedKey.value = matched.row.key
+  await nextTick()
+  const element = Array.from(document.querySelectorAll<HTMLElement>('[data-store-row]')).find(
+    (node) => node.dataset.storeRow === matched.row.key,
+  )
+  element?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+
+watch([marketTarget, loading], () => {
+  void focusMarketTarget()
+})
+
+onMounted(async () => {
+  await load()
+  await focusMarketTarget()
+})
 </script>
 
 <template>
@@ -681,6 +767,7 @@ onMounted(load)
 
   <Alert v-if="error" tone="danger" role="alert" class="mb-3">{{ error }}</Alert>
   <Alert v-if="notice" tone="success" class="mb-3">{{ notice }}</Alert>
+  <Alert v-if="missingTarget" tone="warning" class="mb-3">未在当前插件目录中找到「{{ missingTarget }}」。</Alert>
   <Alert v-if="catalogError" tone="danger" role="alert" class="mb-3">
     无法读取插件目录：{{ catalogError }}
   </Alert>
@@ -712,11 +799,33 @@ onMounted(load)
 
   <section v-else class="@container">
     <div v-if="visibleRows.length" class="grid grid-cols-1 gap-4 @3xl:grid-cols-2 @6xl:grid-cols-3">
-      <Card v-for="row in visibleRows" :key="row.key">
+      <div
+        v-for="row in visibleRows"
+        :key="row.key"
+        :data-store-row="row.key"
+        class="flex min-w-0"
+      >
+      <Card
+        :class="highlightedKey === row.key ? 'w-full border-primary ring-2 ring-ring/40' : 'w-full'"
+      >
         <CardHeader>
           <div class="flex min-w-0 items-start justify-between gap-2">
-            <CardTitle class="min-w-0 break-all">{{ row.name }}</CardTitle>
-            <Badge :variant="badgeTone(row)">{{ badgeLabel(row) }}</Badge>
+            <div class="flex min-w-0 items-center gap-2.5">
+              <span class="grid size-8 shrink-0 place-items-center overflow-hidden rounded-lg border border-border bg-muted text-muted-foreground dark:bg-white/95 dark:text-slate-700">
+                <img
+                  v-if="rowIconUrl(row)"
+                  :src="rowIconUrl(row)"
+                  alt=""
+                  class="size-full object-cover"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  @error="markIconBroken(rowIconUrl(row))"
+                />
+                <Icon v-else name="puzzle" class="size-4" />
+              </span>
+              <CardTitle class="min-w-0 break-all">{{ row.name }}</CardTitle>
+            </div>
+            <Badge :variant="badgeTone(row)" class="shrink-0">{{ badgeLabel(row) }}</Badge>
           </div>
           <CardDescription class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <span class="break-all font-mono">{{ row.runtimeId }}</span>
@@ -846,6 +955,7 @@ onMounted(load)
           </template>
         </CardFooter>
       </Card>
+      </div>
     </div>
 
     <Card v-else>

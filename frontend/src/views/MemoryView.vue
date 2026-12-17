@@ -16,8 +16,14 @@ import CardHeader from '@/components/ui/CardHeader.vue'
 import CardTitle from '@/components/ui/CardTitle.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
+import Select from '@/components/ui/Select.vue'
 import Textarea from '@/components/ui/Textarea.vue'
+import MemoryContextPanel from '@/components/memory-panels/MemoryContextPanel.vue'
+import MemoryLocalFactsPanel from '@/components/memory-panels/MemoryLocalFactsPanel.vue'
+import MemoryKnowledgePanel from '@/components/memory-panels/MemoryKnowledgePanel.vue'
+import MemorySummariesPanel from '@/components/memory-panels/MemorySummariesPanel.vue'
 import { api, post } from '@/lib/api'
+import type { ContextStatus } from '@/lib/context-format'
 
 // 接口字段均按 core/memory-admin.ts 的 catalog()/session()/facts()/backups()/backup()/restore() 实际返回核实。
 type SessionSummary = {
@@ -270,6 +276,112 @@ function projectionState(row: SessionRow) {
   return projection.enabled ? "confirmed" : "pending"
 }
 
+const projectionBusyId = ref("")
+const projectionExpandedId = ref("")
+
+function toggleProjectionPreview(row: SessionRow) {
+  const id = typeof row?.id === "string" ? row.id : ""
+  if (!id) return
+  projectionExpandedId.value = projectionExpandedId.value === id ? "" : id
+}
+
+async function toggleToolProjection(row: SessionRow) {
+  const projection = projectionFor(row)
+  if (!projection || !selectedId.value || projectionBusyId.value) return
+  projectionBusyId.value = projection.record_id
+  actionError.value = ""
+  actionNotice.value = ""
+  try {
+    await post("/api/memory/session/tool-projection", {
+      id: selectedId.value,
+      record_id: projection.record_id,
+      revision: projection.revision,
+      enabled: !projection.enabled,
+    })
+    actionNotice.value = projection.enabled
+      ? "已恢复这条回复在模型上下文中的原文。"
+      : "已隐藏这条回复在模型上下文中的工具标记。"
+    await Promise.all([loadDetail(), loadContext()])
+  } catch (caught: any) {
+    actionError.value = String(caught?.message ?? "切换工具标记投影失败")
+  } finally {
+    projectionBusyId.value = ""
+  }
+}
+
+// ---------- 子页签 & 所选会话上下文 ----------
+type MemoryTab = 'sessions' | 'context' | 'local-facts' | 'facts' | 'knowledge' | 'summaries' | 'backups'
+const memoryTabs: { id: MemoryTab; label: string }[] = [
+  { id: 'sessions', label: '会话档案' },
+  { id: 'context', label: '上下文与日记' },
+  { id: 'local-facts', label: '独立事实' },
+  { id: 'facts', label: '共享事实' },
+  { id: 'knowledge', label: '检索与共享空间' },
+  { id: 'summaries', label: '日记与摘要' },
+  { id: 'backups', label: '备份与恢复' },
+]
+const activeTab = ref<MemoryTab>('sessions')
+const currentSessionId = ref('')
+const sessionContext = ref<ContextStatus | null>(null)
+const contextError = ref('')
+const contextLoading = ref(false)
+let contextSeq = 0
+
+const activeSessionId = computed(() => selectedId.value || currentSessionId.value || catalogItems.value[0]?.id || '')
+const sessionChoices = computed(() => {
+  const list = [...catalogItems.value]
+  if (currentSessionId.value && !list.some((item) => item.id === currentSessionId.value)) {
+    list.unshift({ id: currentSessionId.value, name: currentSessionId.value, last_persona: null, bytes: 0, updated_at: '' })
+  }
+  return list
+})
+
+async function loadCurrentSession() {
+  try {
+    const cur = await api<{ id?: string }>('/api/session/current')
+    currentSessionId.value = typeof cur?.id === 'string' ? cur.id : ''
+    if (!selectedId.value && currentSessionId.value) {
+      selectedId.value = currentSessionId.value
+      loadDetail()
+      loadContext()
+    }
+  } catch {
+    // 离线或无当前会话时忽略
+  }
+}
+
+async function loadContext() {
+  const id = activeSessionId.value
+  if (!id) {
+    sessionContext.value = null
+    return
+  }
+  const seq = ++contextSeq
+  contextLoading.value = true
+  contextError.value = ''
+  try {
+    const data = await api<ContextStatus>('/api/session/context?id=' + encodeURIComponent(id))
+    if (seq !== contextSeq) return
+    sessionContext.value = data
+  } catch (caught: any) {
+    if (seq !== contextSeq) return
+    sessionContext.value = null
+    contextError.value = String(caught?.message ?? '无法读取上下文状态')
+  } finally {
+    if (seq === contextSeq) contextLoading.value = false
+  }
+}
+
+function onContextUpdated(value: ContextStatus) {
+  sessionContext.value = value
+  loadCatalog()
+}
+
+function onTargetSessionSelect(id: string) {
+  if (!id) return
+  selectSession(id)
+}
+
 async function loadDetail() {
   const id = selectedId.value
   if (!id) {
@@ -312,6 +424,7 @@ function selectSession(id: string) {
   actionNotice.value = ""
   notice.value = ""
   loadDetail()
+  loadContext()
 }
 
 function submitDetailSearch() {
@@ -570,13 +683,16 @@ async function submitRestore(id: string) {
 function refreshAll() {
   notice.value = ""
   loadCatalog()
+  loadCurrentSession()
   loadFacts()
   loadBackups()
   if (selectedId.value) loadDetail()
+  loadContext()
 }
 
 onMounted(() => {
   loadCatalog()
+  loadCurrentSession()
   loadFacts()
   loadBackups()
 })
@@ -634,8 +750,71 @@ onMounted(() => {
     </div>
   </section>
 
+  <!-- 页签与当前查看会话选择 -->
+  <div class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-3 py-2.5">
+    <div role="tablist" aria-label="记忆管理分区" class="flex flex-wrap items-center gap-1">
+      <button
+        v-for="tab in memoryTabs"
+        :key="tab.id"
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === tab.id"
+        class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
+        :class="activeTab === tab.id ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground'"
+        @click="activeTab = tab.id"
+      >
+        {{ tab.label }}
+      </button>
+    </div>
+    <div v-if="sessionChoices.length" class="flex min-w-0 items-center gap-2">
+      <label for="memory-active-session" class="shrink-0 text-xs text-muted-foreground">查看档案</label>
+      <Select
+        id="memory-active-session"
+        :model-value="activeSessionId"
+        class="h-8 w-[210px] text-xs"
+        @update:model-value="onTargetSessionSelect"
+      >
+        <option v-for="item in sessionChoices" :key="item.id" :value="item.id">
+          {{ item.name || item.id }}{{ item.id === currentSessionId ? '（当前）' : '' }}
+        </option>
+      </Select>
+    </div>
+  </div>
+
+  <!-- 上下文与日记 -->
+  <section v-if="activeTab === 'context'" class="@container">
+    <MemoryContextPanel
+      v-if="activeSessionId"
+      :session-id="activeSessionId"
+      :context="sessionContext"
+      :load-error="contextError"
+      :loading="contextLoading"
+      :chat-busy="catalogBusy"
+      @updated="onContextUpdated"
+      @reload="loadContext"
+    />
+    <Card v-else><CardContent class="py-10 text-center text-xs text-muted-foreground">暂无可选会话档案。</CardContent></Card>
+  </section>
+
+  <!-- 独立事实 -->
+  <section v-else-if="activeTab === 'local-facts'" class="@container">
+    <MemoryLocalFactsPanel v-if="activeSessionId" :session-id="activeSessionId" />
+    <Card v-else><CardContent class="py-10 text-center text-xs text-muted-foreground">暂无可选会话档案。</CardContent></Card>
+  </section>
+
+  <!-- 记忆检索与共享空间 -->
+  <section v-else-if="activeTab === 'knowledge'" class="@container">
+    <MemoryKnowledgePanel v-if="activeSessionId" :session-id="activeSessionId" />
+    <Card v-else><CardContent class="py-10 text-center text-xs text-muted-foreground">暂无可选会话档案。</CardContent></Card>
+  </section>
+
+  <!-- 日记与摘要 -->
+  <section v-else-if="activeTab === 'summaries'" class="@container">
+    <MemorySummariesPanel />
+  </section>
+
   <!-- 规范 5.2：左右两栏在 @container 下折叠为单列 -->
-  <section class="@container">
+  <section v-else-if="activeTab === 'sessions'" class="@container">
     <div class="grid grid-cols-1 gap-4 @4xl:grid-cols-[minmax(0,21rem)_minmax(0,1fr)]">
       <Card class="min-w-0">
         <CardHeader>
@@ -876,10 +1055,36 @@ onMounted(() => {
                       class="min-w-0 break-all"
                     >{{ row.persona_name }}</span>
                     <span class="tabular-nums">{{ formatTime(row.ts) }}</span>
-                    <Badge v-if="projectionState(row) === 'confirmed'" variant="success">工具标记已确认</Badge>
-                    <Badge v-else-if="projectionState(row) === 'pending'" variant="outline">工具标记待确认</Badge>
+                    <Badge v-if="projectionState(row) === 'confirmed'" variant="success">已隐藏工具标记</Badge>
+                    <Badge v-else-if="projectionState(row) === 'pending'" variant="outline">可隐藏工具标记</Badge>
                   </div>
                   <p class="whitespace-pre-wrap break-all text-sm leading-relaxed">{{ messageText(row) }}</p>
+                  <div
+                    v-if="projectionFor(row)"
+                    class="mt-1.5 flex flex-col gap-1.5 rounded-lg border border-border/70 bg-background/80 p-2 text-xs text-foreground"
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        class="text-left text-[11px] font-medium text-primary underline underline-offset-2"
+                        @click="toggleProjectionPreview(row)"
+                      >
+                        {{ projectionExpandedId === row.id ? '收起模型上下文预览' : projectionFor(row)?.enabled ? '查看已隐藏工具标记的上下文' : '预览隐藏工具标记后的上下文' }}
+                      </button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        :disabled="projectionBusyId === row.id"
+                        @click="toggleToolProjection(row)"
+                      >
+                        {{ projectionBusyId === row.id ? '提交中…' : projectionFor(row)?.enabled ? '恢复原文' : '隐藏工具标记' }}
+                      </Button>
+                    </div>
+                    <pre
+                      v-if="projectionExpandedId === row.id"
+                      class="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/60 p-2 font-mono text-[11px] leading-relaxed text-muted-foreground"
+                    >{{ projectionFor(row)?.text }}</pre>
+                  </div>
                 </div>
               </div>
               <div v-else class="min-w-0 rounded-lg border border-border bg-muted/50 px-3 py-2">
@@ -929,9 +1134,9 @@ onMounted(() => {
     </div>
   </section>
 
-  <section class="@container mt-4">
-    <div class="grid grid-cols-1 gap-4 @4xl:grid-cols-2">
-      <Card class="min-w-0">
+  <section v-else-if="activeTab === 'facts' || activeTab === 'backups'" class="@container">
+    <div class="grid grid-cols-1 gap-4">
+      <Card v-if="activeTab === 'facts'" class="min-w-0">
         <CardHeader>
           <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
             <CardTitle>共享事实</CardTitle>
@@ -987,7 +1192,7 @@ onMounted(() => {
         </CardFooter>
       </Card>
 
-      <Card class="min-w-0">
+      <Card v-if="activeTab === 'backups'" class="min-w-0">
         <CardHeader>
           <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
             <CardTitle>记忆备份</CardTitle>

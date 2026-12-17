@@ -23,6 +23,8 @@ import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
+const emit = defineEmits<{ (event: 'refresh'): void }>()
+
 // 所有接口字段均按 core/web.ts、core/host-updates.ts、core/console-access.ts、
 // core/network-proxy.ts、core/download-sources.ts、core/cache-diagnostics.ts 与 core/cache-probe.ts 核实。
 const CONFLICT_MESSAGE = '配置已变化，请刷新后重试。'
@@ -330,6 +332,7 @@ async function saveAccess() {
     applyAccessDraft(data)
     passwordChanged.value = changed
     accessNotice.value = changed ? '' : '控制台访问设置已保存。'
+    emit('refresh')
   } catch (caught: any) {
     accessError.value = conflictAwareError(caught, '保存控制台访问设置失败')
   } finally {
@@ -395,28 +398,41 @@ const networkError = ref('')
 const networkNotice = ref('')
 const testResult = ref<NetworkTestResult | null>(null)
 
-const downloadModeLabels: Record<string, string> = {
-  multi: '自动 · 双镜像优先',
-  auto: 'GitHub 优先（旧设置）',
-  mirror: 'GH-Proxy 优先（旧设置）',
-  github: '仅 GitHub 原地址',
-  custom: '自定义镜像优先',
-}
+const downloadModeOptions = [
+  { value: 'multi', label: '自动 · 双镜像优先（推荐）', help: '依次尝试 GH-Proxy（gh-proxy.org）、GHFast（ghfast.top）和 GitHub。' },
+  { value: 'auto', label: 'GitHub 优先', help: 'GitHub 下载失败时使用 GH-Proxy（gh-proxy.org）。' },
+  { value: 'mirror', label: 'GH-Proxy 优先', help: 'GH-Proxy（gh-proxy.org）下载失败时直接使用 GitHub。' },
+  { value: 'github', label: '仅 GitHub 原地址', help: '只从 GitHub 下载，不使用公共加速或自定义镜像。' },
+  { value: 'custom', label: '自定义镜像优先', help: '自定义镜像下载失败时直接使用 GitHub。' },
+] as const
+
+const downloadModeSet = new Set<string>(downloadModeOptions.map((item) => item.value))
 
 function downloadModeLabel(mode: unknown) {
   const key = String(mode ?? '')
-  return downloadModeLabels[key] ?? (key || '未设置')
+  const matched = downloadModeOptions.find((item) => item.value === key)
+  return matched ? matched.label : (key || '未设置')
+}
+
+function downloadModeHelp(mode: string) {
+  const matched = downloadModeOptions.find((item) => item.value === mode)
+  if (!matched) return ''
+  const tail = mode === 'github'
+    ? ''
+    : ' 镜像只接收公开下载路径，下载后仍按 GitHub 记录做摘要校验，模型请求和凭据不会发给镜像。'
+  return matched.help + tail
 }
 
 function applyNetworkDraft(data: NetworkView) {
   const settings = data.settings
-  const mode = typeof settings?.download_mode === 'string' ? settings.download_mode : ''
-  const knownChoice = mode === 'github' || mode === 'custom'
+  const mode = typeof settings?.download_mode === 'string' && downloadModeSet.has(settings.download_mode)
+    ? settings.download_mode
+    : 'multi'
   netDraft.value = {
     enabled: settings?.enabled === true,
     url: typeof settings?.url === 'string' ? settings.url : '',
     no_proxy: typeof settings?.no_proxy === 'string' ? settings.no_proxy : '',
-    download_mode: knownChoice ? mode : '',
+    download_mode: mode,
     mirror_url: typeof settings?.mirror_url === 'string' ? settings.mirror_url : '',
   }
 }
@@ -427,6 +443,7 @@ const networkProxyBadge = computed(() =>
     : { variant: 'outline' as const, text: '未启用代理' },
 )
 const mirrorRequired = computed(() => netDraft.value.download_mode === 'custom')
+const downloadHelpText = computed(() => downloadModeHelp(netDraft.value.download_mode))
 const effectiveSummary = computed(() => {
   const value = network.value?.effective
   if (!value) return '—'
@@ -437,10 +454,6 @@ const effectiveSummary = computed(() => {
 const networkNoProxyText = computed(() => {
   const list = network.value?.effective?.noProxy
   return Array.isArray(list) && list.length ? list.join(', ') : '—'
-})
-const networkSavedLegacyMode = computed(() => {
-  const mode = network.value?.settings?.download_mode ?? ''
-  return mode && mode !== 'github' && mode !== 'custom' ? mode : ''
 })
 
 function proxyRouteLabel(result: NetworkTestResult) {
@@ -485,11 +498,11 @@ async function saveNetwork() {
       url: netDraft.value.url.trim(),
       no_proxy: netDraft.value.no_proxy.trim(),
     }
-    if (netDraft.value.download_mode === 'github') {
-      payload.download_mode = 'github'
-    } else if (netDraft.value.download_mode === 'custom') {
-      payload.download_mode = 'custom'
-      payload.mirror_url = netDraft.value.mirror_url.trim()
+    if (downloadModeSet.has(netDraft.value.download_mode)) {
+      payload.download_mode = netDraft.value.download_mode
+      if (netDraft.value.download_mode === 'custom') {
+        payload.mirror_url = netDraft.value.mirror_url.trim()
+      }
     }
     const data = await post<NetworkView>('/api/network', payload)
     network.value = data
@@ -1251,47 +1264,29 @@ onMounted(() => {
             </div>
             <div class="flex min-w-0 flex-col gap-3">
               <h4 class="text-[13px] font-semibold text-card-foreground">下载源</h4>
-              <div class="grid gap-1.5">
-                <p class="flex items-baseline gap-1 text-[13px] font-medium"><span>下载源</span></p>
-                <div role="radiogroup" aria-label="下载源" class="grid grid-cols-1 gap-2 @lg:grid-cols-2">
-                  <button
-                    type="button"
-                    role="radio"
-                    :aria-checked="netDraft.download_mode === 'github'"
-                    :class="choiceClass(netDraft.download_mode === 'github')"
-                    :disabled="networkSaving || proxyTesting"
-                    @click="netDraft.download_mode = 'github'"
-                  >
-                    <span class="text-[13px] font-medium">GitHub 原地址</span>
-                    <span class="text-[11px] leading-normal">仅从 GitHub 下载，不使用第三方加速或镜像。</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    :aria-checked="netDraft.download_mode === 'custom'"
-                    :class="choiceClass(netDraft.download_mode === 'custom')"
-                    :disabled="networkSaving || proxyTesting"
-                    @click="netDraft.download_mode = 'custom'"
-                  >
-                    <span class="text-[13px] font-medium">镜像地址</span>
-                    <span class="text-[11px] leading-normal">优先使用下方自定义 HTTPS 镜像，失败时回退 GitHub。</span>
-                  </button>
-                </div>
-                <p v-if="!netDraft.download_mode" class="text-[11px] leading-normal text-muted-foreground">
-                  当前保存的下载偏好为「{{ downloadModeLabel(network.settings.download_mode) }}」（{{ networkSavedLegacyMode }}）；未选择上方选项时保存会保留该偏好。
-                </p>
-              </div>
+              <Field label="本体和插件下载源" for="network-download-mode" :hint="downloadHelpText">
+                <Select
+                  id="network-download-mode"
+                  v-model="netDraft.download_mode"
+                  :disabled="networkSaving || proxyTesting"
+                >
+                  <option v-for="opt in downloadModeOptions" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </Select>
+              </Field>
               <Field
-                label="镜像地址"
+                v-if="mirrorRequired"
+                label="自定义镜像地址"
                 for="network-mirror-url"
-                :hint="mirrorRequired ? '须为 HTTPS 地址，不可包含凭据、查询参数或片段；基础地址保留原路径，需要在末尾拼接完整下载链接时写 /{url}。' : '仅在选择「镜像地址」时可编辑；当前选择下不会提交镜像地址。'"
+                hint="须为 HTTPS 地址，不可包含凭据、查询参数或片段；基础地址保留原路径，若需在末尾拼接完整下载链接请写 /{url}。"
               >
                 <Input
                   id="network-mirror-url"
                   v-model="netDraft.mirror_url"
                   placeholder="https://mirror.example.com"
                   autocomplete="off"
-                  :disabled="networkSaving || proxyTesting || !mirrorRequired"
+                  :disabled="networkSaving || proxyTesting"
                 />
               </Field>
               <Alert v-if="network.invalidProxy" tone="warning">已保存的旧代理地址已隐藏；单独修改下载源不会清除或启用它。</Alert>

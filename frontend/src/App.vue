@@ -1,14 +1,20 @@
+<!--
+  Copyright (c) 2026 iinukami and contributors.
+  SPDX-License-Identifier: AGPL-3.0-only
+  Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
 <script setup vapor lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
 import LoginScreen from './components/layout/LoginScreen.vue'
 import AppShell from './components/layout/AppShell.vue'
-import { api } from './lib/api'
+import { api, onUnauthorized } from './lib/api'
 import { applyTheme, watchSystemTheme } from './lib/theme'
 
 const gate = ref<"checking" | "login" | "ready">("checking")
 const status = ref<any>(null)
 const degraded = ref("")
 let stopTheme = () => {}
+let stopUnauthorized = () => {}
 
 async function loadStatus() {
   try {
@@ -29,10 +35,16 @@ async function loadStatus() {
 onMounted(() => {
   applyTheme()
   stopTheme = watchSystemTheme()
+  stopUnauthorized = onUnauthorized(() => {
+    gate.value = "login"
+  })
   loadStatus()
 })
 
-onUnmounted(() => stopTheme())
+onUnmounted(() => {
+  stopTheme()
+  stopUnauthorized()
+})
 </script>
 
 <template>

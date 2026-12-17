@@ -1,5 +1,10 @@
+<!--
+  Copyright (c) 2026 iinukami and contributors.
+  SPDX-License-Identifier: AGPL-3.0-only
+  Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
 <script setup vapor lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
@@ -10,19 +15,225 @@ import CardFooter from '@/components/ui/CardFooter.vue'
 import CardHeader from '@/components/ui/CardHeader.vue'
 import CardTitle from '@/components/ui/CardTitle.vue'
 import Icon from '@/components/ui/Icon.vue'
-import { post } from '@/lib/api'
+import { api, post } from '@/lib/api'
+import { navigate, navigateHash } from '@/lib/router'
+
+type CatalogCommunityEntry = {
+  id: string
+  repository?: string
+  icon?: string
+}
+
+type CommunityPlanEntry = {
+  id: string
+  action?: string
+  version?: string
+  installedVersion?: string
+  repository?: string
+}
+
+type PluginPageEntry = {
+  owner: string
+  path: string
+  title?: string
+  name?: string
+  settings?: boolean
+  navigation?: boolean
+}
+
+type PluginGroup = {
+  plugin: any
+  grouped: boolean
+  children: any[]
+}
 
 const props = withDefaults(defineProps<{ status?: any }>(), { status: null })
 const emit = defineEmits<{ (event: "refresh"): void }>()
 
 const pending = ref<string>("")
 const failure = ref<string>("")
+const communityCatalog = ref<CatalogCommunityEntry[]>([])
+const communityPlans = ref<CommunityPlanEntry[] | null>(null)
+const brokenIcons = ref<Record<string, boolean>>({})
+const expandedGroups = ref<Record<string, boolean>>({})
+
+// 与 core/ui/community-icons.js + market/assets/catalog-validation.js 保持一致：
+// 只接受合法的 SHA-256 审核图标路径（assets/community-icons/<sha>.png），经同源 /api/market-icons/<sha>.png 读取。
+const REVIEWED_ICON_RE = /^(?:\/?market\/)?assets\/community-icons\/([0-9a-f]{64})\.png$/
+const SAFE_ICON_ORIGIN = "https://raw.githubusercontent.com"
+const SAFE_ICON_PATH_RE = /^\/iinukami\/whalelife\/main\/market\/assets\/community-icons\/([0-9a-f]{64})\.png$/
+
+function safeCommunityIconUrl(raw: unknown): string {
+  if (typeof raw !== "string") return ""
+  const trimmed = raw.trim()
+  const rel = REVIEWED_ICON_RE.exec(trimmed)
+  if (rel) return "/api/market-icons/" + rel[1] + ".png"
+  try {
+    const url = new URL(trimmed)
+    if (url.origin === SAFE_ICON_ORIGIN && !url.search && !url.hash) {
+      const match = SAFE_ICON_PATH_RE.exec(url.pathname)
+      if (match) return "/api/market-icons/" + match[1] + ".png"
+    }
+  } catch {
+    return ""
+  }
+  return ""
+}
+
+function repositoryKey(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\/$/, "").toLowerCase() : ""
+}
+
+function belongs(id: string, parent: string): boolean {
+  return id === parent || id.startsWith(parent + "/")
+}
 
 // builtin 为核心服务（models/personas/web…），不提供启停，也不与用户插件混排。
 const allPlugins = computed<any[]>(() => (Array.isArray(props.status?.plugins) ? props.status.plugins : []))
 const plugins = computed<any[]>(() => allPlugins.value.filter((plugin) => !plugin?.builtin))
 const builtins = computed<any[]>(() => allPlugins.value.filter((plugin) => plugin?.builtin))
-const pages = computed<any[]>(() => (Array.isArray(props.status?.pluginPages) ? props.status.pluginPages : []))
+const pages = computed<PluginPageEntry[]>(() => (Array.isArray(props.status?.pluginPages) ? props.status.pluginPages : []))
+
+// 参考 core/ui/extensions.js：仅显式声明 console.groupChildren === true 的已存在祖先插件会收纳其子插件；
+// 若 manifest 显式声明 parent 且父插件也存在，同样将其归入父插件下。
+function pluginGroupOwner(id: string): any | null {
+  const list = plugins.value
+  const self = list.find((plugin) => plugin?.id === id)
+  const declaredParentId = typeof self?.parent === "string" ? self.parent : typeof self?.parent?.id === "string" ? self.parent.id : ""
+  const optedAncestor = list
+    .filter((plugin) => plugin?.console?.groupChildren === true && typeof plugin.id === "string" && belongs(id, plugin.id))
+    .sort((a, b) => String(a.id).length - String(b.id).length)[0] ?? null
+  if (optedAncestor) return optedAncestor
+  if (declaredParentId && declaredParentId !== id) {
+    const parent = list.find((plugin) => plugin?.id === declaredParentId)
+    if (parent) return parent
+  }
+  return null
+}
+
+const pluginGroups = computed<PluginGroup[]>(() => {
+  const list = plugins.value
+  const topLevel = list.filter((plugin) => {
+    const owner = pluginGroupOwner(String(plugin?.id ?? ""))
+    return !owner || owner.id === plugin.id
+  })
+  return topLevel.map((plugin) => {
+    const id = String(plugin?.id ?? "")
+    const children = list.filter((candidate) => {
+      const cid = String(candidate?.id ?? "")
+      if (!cid || cid === id) return false
+      const owner = pluginGroupOwner(cid)
+      return owner?.id === id
+    })
+    return {
+      plugin,
+      grouped: plugin?.console?.groupChildren === true || children.length > 0,
+      children,
+    }
+  })
+})
+
+const activePluginIds = computed(() =>
+  new Set(plugins.value.filter((plugin) => plugin?.status === "active").map((plugin) => String(plugin.id))),
+)
+
+function pagesForPlugin(pluginId: string): PluginPageEntry[] {
+  return pages.value.filter((page) => page?.owner === pluginId && typeof page?.path === "string" && page.path.startsWith("/plugins/"))
+}
+
+function primaryPageForPlugin(plugin: any): PluginPageEntry | null {
+  if (!plugin?.id) return null
+  const own = pagesForPlugin(String(plugin.id))
+  if (!own.length) return null
+  return own.find((page) => page.settings) ?? own.find((page) => page.navigation) ?? own[0] ?? null
+}
+
+function pageHash(path: string): string {
+  return "#extension:" + encodeURIComponent(path)
+}
+
+function pluginHashLink(id: string): string {
+  return "#plugin:" + encodeURIComponent(id)
+}
+
+function openPage(path: string) {
+  navigateHash(pageHash(path))
+}
+
+function openPluginPage(plugin: any) {
+  const target = primaryPageForPlugin(plugin)
+  if (target) {
+    openPage(target.path)
+    return
+  }
+  if (plugin?.id) navigateHash(pluginHashLink(String(plugin.id)))
+}
+
+function installedIconUrl(plugin: any): string {
+  const id = String(plugin?.id ?? "")
+  if (!id) return ""
+  const entry = communityCatalog.value.find((item) => item.id === id)
+  const url = entry ? safeCommunityIconUrl(entry.icon) : ""
+  if (!url || brokenIcons.value[url]) return ""
+  if (plugin?.repository != null) {
+    return repositoryKey(plugin.repository) === repositoryKey(entry?.repository) ? url : ""
+  }
+  if (!communityPlans.value) return ""
+  const matched = communityPlans.value.find(
+    (item) =>
+      item.id === id &&
+      item.action === "installed" &&
+      (item.installedVersion || item.version) === plugin?.version &&
+      repositoryKey(item.repository) === repositoryKey(entry?.repository),
+  )
+  return matched ? url : ""
+}
+
+function markIconBroken(url: string) {
+  if (!url || brokenIcons.value[url]) return
+  brokenIcons.value = { ...brokenIcons.value, [url]: true }
+}
+
+function isGroupExpanded(id: string): boolean {
+  return expandedGroups.value[id] !== false
+}
+
+function toggleGroup(id: string) {
+  expandedGroups.value = { ...expandedGroups.value, [id]: !isGroupExpanded(id) }
+}
+
+async function loadCommunityIcons() {
+  let entries: CatalogCommunityEntry[] = []
+  try {
+    const data = await api<{ community?: unknown }>("/api/market-catalog")
+    if (Array.isArray(data?.community)) {
+      entries = data.community.filter((item): item is CatalogCommunityEntry => !!item && typeof item === "object" && typeof (item as any).id === "string")
+    }
+  } catch {
+    try {
+      const fallback = await api<{ community?: unknown }>("/market/catalog.json")
+      if (Array.isArray(fallback?.community)) {
+        entries = fallback.community.filter((item): item is CatalogCommunityEntry => !!item && typeof item === "object" && typeof (item as any).id === "string")
+      }
+    } catch {
+      return
+    }
+  }
+  communityCatalog.value = entries
+  const needsIdentity = plugins.value.some((plugin) => {
+    const entry = entries.find((item) => item.id === plugin?.id)
+    return !!entry && !!safeCommunityIconUrl(entry.icon) && plugin?.repository == null
+  })
+  if (!needsIdentity) return
+  try {
+    const data = await api<{ plugins?: unknown }>("/api/community-plugins")
+    if (Array.isArray(data?.plugins)) {
+      communityPlans.value = data.plugins.filter((item): item is CommunityPlanEntry => !!item && typeof item === "object" && typeof (item as any).id === "string")
+    }
+  } catch {
+    // 图标为增强展示，社区目录核对失败静默降级为默认图标。
+  }
+}
 
 // 与主干 runtime.ts 的状态枚举保持一致：loading / active / stopped / failed / blocked。
 const stateLabels: Record<string, string> = {
@@ -48,6 +259,10 @@ function canManage(plugin: any) {
   return !plugin?.builtin
 }
 
+function isEnabled(plugin: any) {
+  return plugin?.enabled ?? plugin?.status === "active"
+}
+
 async function act(plugin: any, action: "start" | "stop" | "reload") {
   if (pending.value) return
   pending.value = plugin.id + ":" + action
@@ -61,6 +276,10 @@ async function act(plugin: any, action: "start" | "stop" | "reload") {
     pending.value = ""
   }
 }
+
+onMounted(() => {
+  void loadCommunityIcons()
+})
 </script>
 
 <template>
@@ -70,8 +289,11 @@ async function act(plugin: any, action: "start" | "stop" | "reload") {
     description="每个插件在独立子进程中运行；停用或故障只切割自身，不影响核心聊天与记忆。"
   >
     <template #actions>
-      <Badge variant="secondary">{{ plugins.length }} 个插件</Badge>
+      <Badge variant="secondary">
+        <span class="tabular-nums">{{ plugins.length }}</span> 个插件
+      </Badge>
       <Button variant="outline" size="sm" @click="emit('refresh')"><Icon name="refresh" />刷新</Button>
+      <Button size="sm" @click="navigate('store')"><Icon name="spark" />插件商店</Button>
     </template>
   </PageHeader>
 
@@ -80,63 +302,168 @@ async function act(plugin: any, action: "start" | "stop" | "reload") {
   </p>
 
   <section class="@container">
-    <div v-if="plugins.length" class="grid grid-cols-1 gap-4 @xl:grid-cols-2 @5xl:grid-cols-3">
-      <Card v-for="plugin in plugins" :key="plugin.id">
+    <div v-if="pluginGroups.length" class="grid grid-cols-1 gap-4 @xl:grid-cols-2 @5xl:grid-cols-3">
+      <Card v-for="group in pluginGroups" :key="group.plugin.id" class="flex flex-col">
         <CardHeader>
-          <div class="flex min-w-0 items-center justify-between gap-2">
-            <CardTitle class="min-w-0 truncate">{{ plugin.name || plugin.id }}</CardTitle>
-            <Badge :variant="tone(plugin)">{{ label(plugin) }}</Badge>
+          <div class="flex min-w-0 items-start justify-between gap-2">
+            <div class="flex min-w-0 items-center gap-2.5">
+              <span class="grid size-8 shrink-0 place-items-center overflow-hidden rounded-lg border border-border bg-muted text-muted-foreground dark:bg-white/95 dark:text-slate-700">
+                <img
+                  v-if="installedIconUrl(group.plugin)"
+                  :src="installedIconUrl(group.plugin)"
+                  alt=""
+                  class="size-full object-cover"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  @error="markIconBroken(installedIconUrl(group.plugin))"
+                />
+                <Icon v-else name="puzzle" class="size-4" />
+              </span>
+              <CardTitle class="min-w-0 truncate">{{ group.plugin.name || group.plugin.id }}</CardTitle>
+            </div>
+            <Badge :variant="tone(group.plugin)" class="shrink-0">{{ label(group.plugin) }}</Badge>
           </div>
           <CardDescription class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span class="break-all font-mono">{{ plugin.id }}</span>
-            <span v-if="plugin.version" class="font-mono">v{{ plugin.version }}</span>
-            <Badge v-if="plugin.builtin" variant="outline">内置</Badge>
+            <span class="break-all font-mono">{{ group.plugin.id }}</span>
+            <span v-if="group.plugin.version" class="font-mono tabular-nums">v{{ group.plugin.version }}</span>
+            <Badge v-if="group.plugin.builtin" variant="outline">内置</Badge>
+            <Badge v-if="group.children.length" variant="secondary">
+              <span class="tabular-nums">{{ group.children.length }}</span> 个子插件
+            </Badge>
           </CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent class="flex-1">
           <p class="text-xs leading-relaxed text-muted-foreground break-words">
-            {{ plugin.description || "该插件没有提供说明。" }}
+            {{ group.plugin.description || "该插件没有提供说明。" }}
           </p>
           <p
-            v-if="plugin.error"
+            v-if="group.plugin.error"
             class="mt-3 rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-[11px] leading-relaxed text-destructive break-all"
           >
-            {{ plugin.error }}
+            {{ group.plugin.error }}
           </p>
+
+          <div v-if="group.children.length" class="mt-4 rounded-lg border border-border bg-muted/40">
+            <button
+              type="button"
+              class="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent/60 rounded-lg"
+              :aria-expanded="isGroupExpanded(group.plugin.id)"
+              @click="toggleGroup(group.plugin.id)"
+            >
+              <span>子插件（<span class="tabular-nums">{{ group.children.length }}</span>）</span>
+              <Icon
+                name="chevron-down"
+                class="size-4 shrink-0 text-muted-foreground transition-transform"
+                :class="isGroupExpanded(group.plugin.id) ? 'rotate-180' : ''"
+              />
+            </button>
+            <ul v-if="isGroupExpanded(group.plugin.id)" class="divide-y divide-border border-t border-border">
+              <li
+                v-for="child in group.children"
+                :key="child.id"
+                class="flex flex-col gap-2 px-3 py-2.5"
+              >
+                <div class="flex min-w-0 items-center justify-between gap-2">
+                  <div class="flex min-w-0 items-center gap-2">
+                    <span
+                      v-if="installedIconUrl(child)"
+                      class="grid size-5 shrink-0 place-items-center overflow-hidden rounded-md border border-border bg-muted dark:bg-white/95"
+                    >
+                      <img
+                        :src="installedIconUrl(child)"
+                        alt=""
+                        class="size-full object-cover"
+                        decoding="async"
+                        referrerpolicy="no-referrer"
+                        @error="markIconBroken(installedIconUrl(child))"
+                      />
+                    </span>
+                    <span class="min-w-0 truncate text-xs font-medium text-foreground">{{ child.name || child.id }}</span>
+                  </div>
+                  <Badge :variant="tone(child)" class="shrink-0">{{ label(child) }}</Badge>
+                </div>
+                <p class="break-all font-mono text-[11px] text-muted-foreground">
+                  {{ child.id }}<span v-if="child.version" class="ml-1.5 tabular-nums">v{{ child.version }}</span>
+                </p>
+                <p
+                  v-if="child.error"
+                  class="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5 text-[11px] leading-relaxed text-destructive break-all"
+                >
+                  {{ child.error }}
+                </p>
+                <div v-if="canManage(child)" class="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    v-if="primaryPageForPlugin(child)"
+                    variant="secondary"
+                    size="sm"
+                    @click="openPluginPage(child)"
+                  ><Icon name="sliders" />打开页面</Button>
+                  <Button
+                    v-if="isEnabled(child)"
+                    variant="outline"
+                    size="sm"
+                    :disabled="pending !== ''"
+                    @click="act(child, 'stop')"
+                  >{{ pending === child.id + ":stop" ? "正在停用…" : "停用" }}</Button>
+                  <Button
+                    v-else
+                    size="sm"
+                    :disabled="pending !== ''"
+                    @click="act(child, 'start')"
+                  >{{ pending === child.id + ":start" ? "正在启用…" : "启用" }}</Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    :disabled="pending !== ''"
+                    @click="act(child, 'reload')"
+                  ><Icon name="refresh" />{{ pending === child.id + ":reload" ? "重载中…" : "重载" }}</Button>
+                </div>
+              </li>
+            </ul>
+          </div>
         </CardContent>
-        <CardFooter v-if="canManage(plugin)">
+        <CardFooter v-if="canManage(group.plugin)" class="flex-wrap">
           <Button
-            v-if="plugin.status === 'active'"
+            v-if="primaryPageForPlugin(group.plugin)"
+            variant="secondary"
+            size="sm"
+            @click="openPluginPage(group.plugin)"
+          ><Icon name="sliders" />打开页面</Button>
+          <Button
+            v-if="isEnabled(group.plugin)"
             variant="outline"
             size="sm"
             :disabled="pending !== ''"
-            @click="act(plugin, 'stop')"
-          >{{ pending === plugin.id + ":stop" ? "正在停用…" : "停用" }}</Button>
+            @click="act(group.plugin, 'stop')"
+          >{{ pending === group.plugin.id + ":stop" ? "正在停用…" : "停用" }}</Button>
           <Button
             v-else
             size="sm"
             :disabled="pending !== ''"
-            @click="act(plugin, 'start')"
-          >{{ pending === plugin.id + ":start" ? "正在启用…" : "启用" }}</Button>
+            @click="act(group.plugin, 'start')"
+          >{{ pending === group.plugin.id + ":start" ? "正在启用…" : "启用" }}</Button>
           <Button
             variant="ghost"
             size="sm"
             :disabled="pending !== ''"
-            @click="act(plugin, 'reload')"
-          ><Icon name="refresh" />{{ pending === plugin.id + ":reload" ? "重载中…" : "重载" }}</Button>
+            @click="act(group.plugin, 'reload')"
+          ><Icon name="refresh" />{{ pending === group.plugin.id + ":reload" ? "重载中…" : "重载" }}</Button>
         </CardFooter>
       </Card>
     </div>
 
     <Card v-else>
-      <CardContent class="flex flex-col items-center gap-2 py-12 text-center">
+      <CardContent class="flex flex-col items-center gap-3 py-12 text-center">
         <span class="grid size-11 place-items-center rounded-lg bg-muted text-muted-foreground">
           <Icon name="puzzle" class="size-5" />
         </span>
         <p class="text-sm font-semibold">尚未安装插件</p>
-        <p class="max-w-[40ch] text-xs leading-relaxed text-muted-foreground">
-          插件市场与安装流程仍在迁移，已安装的插件会在刷新后出现在这里。
+        <p class="max-w-[42ch] text-xs leading-relaxed text-muted-foreground text-pretty">
+          前往插件商店浏览官方与社区收录的插件，按需安装并管理它们的运行状态。
         </p>
+        <Button size="sm" @click="navigate('store')">
+          <Icon name="spark" />前往插件商店
+        </Button>
       </CardContent>
     </Card>
   </section>
@@ -145,22 +472,32 @@ async function act(plugin: any, action: "start" | "stop" | "reload") {
     <Card>
       <CardHeader>
         <CardTitle>插件页面</CardTitle>
-        <CardDescription>插件经 ctx.web.page 注册的页面，以 iframe 挂载在控制台内。</CardDescription>
+        <CardDescription>插件经 ctx.web.page 注册的页面，以 iframe 挂载在控制台内，点击可直接打开。</CardDescription>
       </CardHeader>
       <CardContent>
         <p v-if="!pages.length" class="text-xs text-muted-foreground">没有注册任何插件页面。</p>
         <ul v-else class="divide-y divide-border">
           <li
             v-for="page in pages"
-            :key="page.path || page.id"
-            class="flex min-w-0 items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+            :key="page.path"
+            class="py-1.5 first:pt-0 last:pb-0"
           >
-            <div class="min-w-0">
-              <p class="truncate text-[13px] font-medium">{{ page.title || page.name || page.path }}</p>
-              <p class="break-all font-mono text-[11px] text-muted-foreground">{{ page.path }}</p>
-            </div>
-            <Badge v-if="page.settings" variant="secondary">设置</Badge>
-            <Badge v-if="page.navigation" variant="outline">导航</Badge>
+            <a
+              :href="pageHash(page.path)"
+              class="flex min-w-0 items-center justify-between gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              @click.prevent="openPage(page.path)"
+            >
+              <div class="min-w-0">
+                <p class="truncate text-[13px] font-medium text-foreground">{{ page.title || page.name || page.path }}</p>
+                <p class="break-all font-mono text-[11px] text-muted-foreground">{{ page.path }}</p>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <Badge v-if="page.settings" variant="secondary">设置</Badge>
+                <Badge v-if="page.navigation" variant="outline">导航</Badge>
+                <Badge v-if="!activePluginIds.has(page.owner)" variant="outline">未运行</Badge>
+                <Icon name="chevron-down" class="size-4 -rotate-90 text-muted-foreground" />
+              </div>
+            </a>
           </li>
         </ul>
       </CardContent>

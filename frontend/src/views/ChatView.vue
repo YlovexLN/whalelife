@@ -11,6 +11,11 @@ import Icon from '@/components/ui/Icon.vue'
 import Select from '@/components/ui/Select.vue'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
+import {
+  describeContextMeter,
+  type ContextStatus,
+} from '@/lib/context-format'
+import { navigate } from '@/lib/router'
 
 // 协议字段以 core/web.ts（/api/session、/api/session/list、/api/session/current、/ws/chat）
 // 与 core/channel-history.ts 的 conversationRows 为准，不臆造源码中不存在的字段。
@@ -63,6 +68,10 @@ const attachError = ref("")
 const dragActive = ref(false)
 // 图片/音频加载失败记录：失败后在原位显示占位与路径文本。
 const failedMedia = ref<Set<string>>(new Set())
+// 顶部紧凑上下文状态条（GET /api/session/context?id=...）。
+const contextStatus = ref<ContextStatus | null>(null)
+const contextLoading = ref(false)
+const contextError = ref("")
 // 规范 6.1：对话页要占满剩余视口高度且不出现双滚动条。先给一个近似值，挂载后按实际页头/顶栏高度测量。
 const panelHeight = ref("calc(100dvh - 11rem)")
 
@@ -72,6 +81,7 @@ let disposed = false
 let reconnectAttempt = 0
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let historySeq = 0
+let contextSeq = 0
 let rafId = 0
 let needsResync = false
 let scrollArmed = false
@@ -129,6 +139,16 @@ const enterHint = computed(() =>
   appendMode.value ? "· Enter 补充本轮，Shift+Enter 换行" : "· Enter 发送，Shift+Enter 换行",
 )
 const errorBanner = computed(() => loadError.value || actionError.value)
+const contextMeter = computed(() => (contextStatus.value ? describeContextMeter(contextStatus.value) : null))
+const contextBarFillClass = computed(() => {
+  const tone = contextMeter.value?.tone
+  if (tone === "danger") return "bg-destructive"
+  if (tone === "warning") return "bg-warning"
+  return "bg-primary"
+})
+const contextBarFillStyle = computed(() => ({
+  width: (contextMeter.value?.progressValue ?? 0) + "%",
+}))
 
 function asElement(value: unknown) {
   return value instanceof HTMLElement ? value : null
@@ -597,6 +617,10 @@ function handleSocketMessage(data: any) {
     finishTurn(data)
     return
   }
+  if (data.type === "stopped") {
+    finishTurn(data)
+    return
+  }
   if (data.type === "error") {
     failTurn(data)
     return
@@ -691,6 +715,7 @@ function finishTurn(data: any) {
   clearTurn()
   scheduleStick()
   void refreshSessions()
+  void loadContext()
 }
 
 function failTurn(data: any) {
@@ -724,6 +749,7 @@ function failTurn(data: any) {
   }
   clearTurn()
   scheduleStick()
+  if (data.entered === true) void loadContext()
 }
 
 function handleSocketClosed() {
@@ -777,6 +803,7 @@ function connect() {
     if (needsResync) {
       needsResync = false
       void loadHistory()
+      void loadContext()
     }
   }
   ws.onmessage = (event) => {
@@ -816,6 +843,32 @@ async function refreshSessions() {
       }))
   } catch (caught: any) {
     if (!disposed && !actionError.value) actionError.value = "无法读取会话列表：" + errorText(caught, "请求失败")
+  }
+}
+
+async function loadContext(targetId = sessionId.value) {
+  const seq = ++contextSeq
+  if (!targetId) {
+    contextStatus.value = null
+    contextError.value = ""
+    contextLoading.value = false
+    return
+  }
+  contextLoading.value = true
+  contextError.value = ""
+  try {
+    const data = await api<ContextStatus>("/api/session/context?id=" + encodeURIComponent(targetId))
+    if (disposed || seq !== contextSeq || targetId !== sessionId.value) return
+    contextStatus.value = data
+    await nextTick()
+    measure()
+  } catch (caught: any) {
+    if (disposed || seq !== contextSeq || targetId !== sessionId.value) return
+    contextError.value = errorText(caught, "读取上下文失败")
+    await nextTick()
+    measure()
+  } finally {
+    if (seq === contextSeq) contextLoading.value = false
   }
 }
 
@@ -893,7 +946,7 @@ async function bootstrap() {
   if (disposed) return
   await refreshSessions()
   if (disposed) return
-  await loadHistory()
+  await Promise.all([loadHistory(), loadContext()])
 }
 
 function retry() {
@@ -906,6 +959,7 @@ function retry() {
   if (loadingHistory.value) return
   void refreshSessions()
   void loadHistory()
+  void loadContext()
 }
 
 // 失败后把原生 select 的显示值拉回当前会话（modelValue 未变时不会自动回写 DOM）。
@@ -935,7 +989,8 @@ async function selectSession(nextId: string) {
     stream.value = null
     messages.value = []
     paging.value = { start: 0, end: 0, total: 0, hasMore: false }
-    await loadHistory()
+    contextStatus.value = null
+    await Promise.all([loadHistory(), loadContext(id)])
   } catch (caught: any) {
     if (disposed) return
     actionError.value = "切换会话失败：" + errorText(caught, "请求失败")
@@ -966,8 +1021,9 @@ async function createSession() {
     stream.value = null
     messages.value = []
     paging.value = { start: 0, end: 0, total: 0, hasMore: false }
+    contextStatus.value = null
     await refreshSessions()
-    await loadHistory()
+    await Promise.all([loadHistory(), loadContext(id)])
   } catch (caught: any) {
     if (!disposed) actionError.value = "新建会话失败：" + errorText(caught, "请求失败")
   } finally {
@@ -1155,6 +1211,72 @@ onUnmounted(() => {
         </div>
       </template>
     </PageHeader>
+
+    <div
+      v-if="sessionId"
+      class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+      :title="contextMeter?.tooltip || contextError || ''"
+    >
+      <template v-if="contextError && !contextMeter">
+        <Icon name="alert" class="size-3.5 text-destructive" />
+        <span class="min-w-0 flex-1 break-all text-destructive">{{ contextError }}</span>
+        <Button variant="ghost" size="sm" class="h-6 px-2 text-[11px]" :disabled="contextLoading" @click="loadContext()">
+          <Icon name="refresh" class="size-3" />重试
+        </Button>
+      </template>
+      <template v-else-if="!contextMeter">
+        <span class="text-muted-foreground">正在读取上下文占用…</span>
+      </template>
+      <template v-else>
+        <div class="flex min-w-0 items-center gap-2">
+          <span class="shrink-0 font-medium text-foreground">上下文</span>
+          <span
+            class="shrink-0 tabular-nums font-medium"
+            :class="contextMeter.tone === 'danger' ? 'text-destructive' : contextMeter.tone === 'warning' ? 'text-warning' : 'text-foreground'"
+          >
+            {{ contextMeter.percentText || (contextMeter.hasLimit ? '未统计' : '容量未知') }}
+          </span>
+          <div
+            v-if="contextMeter.hasLimit"
+            class="h-1.5 w-20 shrink-0 overflow-hidden rounded-full bg-muted sm:w-28"
+            role="progressbar"
+            :aria-valuenow="Math.round(contextMeter.progressValue)"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <div class="h-full rounded-full transition-all" :class="contextBarFillClass" :style="contextBarFillStyle" />
+          </div>
+          <Badge variant="secondary" class="shrink-0">{{ contextMeter.sourceLabel }}</Badge>
+          <Badge v-if="contextMeter.settingsChanged" variant="warning" class="shrink-0">设置已变更</Badge>
+        </div>
+
+        <span class="min-w-0 truncate text-muted-foreground tabular-nums">
+          {{ contextMeter.modelName }} · {{ contextMeter.metrics.compact }}
+        </span>
+
+        <div class="ml-auto flex shrink-0 items-center gap-2">
+          <a
+            v-if="!contextMeter.hasLimit"
+            href="#models"
+            class="text-[11px] font-medium text-primary underline-offset-4 hover:underline"
+            @click.prevent="navigate('models')"
+          >
+            填写上下文上限
+          </a>
+          <span v-if="contextError" class="text-[11px] text-destructive">{{ contextError }}</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            class="h-6 px-2 text-[11px]"
+            :disabled="contextLoading"
+            title="刷新上下文占用"
+            @click="loadContext()"
+          >
+            <Icon name="refresh" class="size-3" />
+          </Button>
+        </div>
+      </template>
+    </div>
 
     <div
       v-if="errorBanner"

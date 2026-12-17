@@ -1,3 +1,8 @@
+<!--
+  Copyright (c) 2026 iinukami and contributors.
+  SPDX-License-Identifier: AGPL-3.0-only
+  Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
 <script setup vapor lang="ts">
 // 规范 4.3：统一「上标签 + 下控件」；说明文字固定 12px，不使用浮动标签。
 const props = withDefaults(defineProps<{ label: string; hint?: string; for?: string; required?: boolean }>(), {

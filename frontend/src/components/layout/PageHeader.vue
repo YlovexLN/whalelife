@@ -1,3 +1,8 @@
+<!--
+  Copyright (c) 2026 iinukami and contributors.
+  SPDX-License-Identifier: AGPL-3.0-only
+  Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
 <script setup vapor lang="ts">
 // 规范 4.3：左侧标题+副标题，右侧操作组，移动端自动折行且不挤压标题。
 const props = withDefaults(defineProps<{ title: string; description?: string; eyebrow?: string }>(), {

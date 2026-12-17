@@ -1,3 +1,8 @@
+<!--
+  Copyright (c) 2026 iinukami and contributors.
+  SPDX-License-Identifier: AGPL-3.0-only
+  Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
 <script setup vapor lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
 import AppSidebar from './AppSidebar.vue'
@@ -44,15 +49,15 @@ onUnmounted(() => stopRouter())
       />
       <main id="content" tabindex="-1" class="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6 xl:p-8">
         <OverviewView v-if="route.id === 'overview'" :status="status" @refresh="emit('refresh')" />
-        <ModelServicesView v-else-if="route.id === 'models'" />
-        <BindingsView v-else-if="route.id === 'bindings'" />
-        <PersonasView v-else-if="route.id === 'personas'" />
+        <ModelServicesView v-else-if="route.id === 'models'" @refresh="emit('refresh')" />
+        <BindingsView v-else-if="route.id === 'bindings'" :status="status" @refresh="emit('refresh')" />
+        <PersonasView v-else-if="route.id === 'personas'" @refresh="emit('refresh')" />
         <MemoryView v-else-if="route.id === 'memory'" />
         <ChatView v-else-if="route.id === 'chat'" />
         <PluginsView v-else-if="route.id === 'plugins'" :status="status" @refresh="emit('refresh')" />
         <LogsView v-else-if="route.id === 'logs'" />
-        <PluginStoreView v-else-if="route.id === 'store'" />
-        <SystemSettingsView v-else-if="route.id === 'system'" />
+        <PluginStoreView v-else-if="route.id === 'store'" @refresh="emit('refresh')" />
+        <SystemSettingsView v-else-if="route.id === 'system'" @refresh="emit('refresh')" />
         <PluginPageView v-else-if="route.id === 'plugin-page'" />
         <PlaceholderView v-else :title="route.label" :description="route.description" />
       </main>

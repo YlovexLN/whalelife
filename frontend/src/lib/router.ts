@@ -61,11 +61,14 @@ export function isPluginPageHash(raw: string) {
   return PLUGIN_PREFIXES.some((prefix) => raw.startsWith(prefix))
 }
 
+const MARKET_PREFIX = "market/"
+const VALID_PLUGIN_ID = /^[a-z][a-z0-9-]*(?:\/[a-z][a-z0-9-]*)*$/
+
 function parseHash(hash: string): RouteId {
   const raw = hash.replace(/^#\/?/, '').split('?')[0]
   if (isPluginPageHash(raw)) return "plugin-page"
-  // 主干把已登录的 /market/ 重定向到 #market，这里继续落到插件商店，避免旧链接失效。
-  if (raw === "market" || raw.startsWith("market/")) return "store"
+  // 主干把已登录的 /market/ 重定向到商店路由，这里继续落到插件商店，避免旧链接失效。
+  if (raw === "market" || raw.startsWith(MARKET_PREFIX)) return "store"
   const direct = allItems.find((item) => item.id === raw)
   return direct ? direct.id : "overview"
 }
@@ -93,9 +96,30 @@ export const pluginHash = computed(() => {
   }
 })
 
+export const marketTarget = computed<string>(() => {
+  const raw = rawHash.value.replace(/^#\/?/, "").split("?")[0]
+  if (!raw.startsWith(MARKET_PREFIX)) return ""
+  const value = raw.slice(MARKET_PREFIX.length)
+  try {
+    const decoded = decodeURIComponent(value)
+    return VALID_PLUGIN_ID.test(decoded) ? decoded : ""
+  } catch {
+    return ""
+  }
+})
+
 export function navigate(id: RouteId) {
-  if (window.location.hash !== "#" + id) window.location.hash = "#" + id
+  const next = "#" + id
+  if (window.location.hash !== next) window.location.hash = next
+  rawHash.value = next
   routeId.value = id
+}
+
+export function navigateHash(hash: string) {
+  const next = hash.startsWith("#") ? hash : "#" + hash
+  if (window.location.hash !== next) window.location.hash = next
+  rawHash.value = next
+  routeId.value = parseHash(next)
 }
 
 export function startRouter() {
