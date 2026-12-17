@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -170,13 +170,46 @@ const hostResultLine = computed(() => {
   return hostResultLabel.value + ' · v' + item.version + ' · ' + formatTime(item.at) + '：' + item.message
 })
 
+// 安装返回 202 后宿主会经历 preparing / restarting；继续读取进度，直到回到 idle 或超时。
+let hostPollTimer: ReturnType<typeof setTimeout> | undefined
+let hostPollDeadline = 0
+
+function stopHostPoll() {
+  if (hostPollTimer !== undefined) clearTimeout(hostPollTimer)
+  hostPollTimer = undefined
+}
+
+function scheduleHostPoll() {
+  stopHostPoll()
+  if (!hostUpdate.value || hostUpdate.value.phase === 'idle') return
+  if (Date.now() > hostPollDeadline) {
+    hostNotice.value = '更新进度核对超时，宿主可能仍在准备重启；请稍后手动刷新状态。'
+    return
+  }
+  hostPollTimer = setTimeout(() => {
+    hostPollTimer = undefined
+    void loadHostUpdate()
+  }, 2000)
+}
+
+// 终态（idle）时清掉「正在准备重启」这类过程提示，避免与失败/完成结果同时出现。
+function reconcileHostNotice(data: HostUpdateView | null) {
+  if (!data || data.phase !== 'idle') return
+  if (hostNotice.value && /正在准备重启|正在安装|更新流程/.test(hostNotice.value)) hostNotice.value = ''
+}
+
 async function loadHostUpdate() {
   hostLoading.value = true
   hostError.value = ''
   try {
-    hostUpdate.value = await api<HostUpdateView>('/api/host-update')
+    const data = await api<HostUpdateView>('/api/host-update')
+    hostUpdate.value = data
+    reconcileHostNotice(data)
+    scheduleHostPoll()
   } catch (caught: any) {
     hostError.value = String(caught?.message ?? '无法读取本体版本信息')
+    // 宿主重启期间请求失败是正常的，继续按节奏核对。
+    if (hostUpdate.value && hostUpdate.value.phase !== 'idle') scheduleHostPoll()
   } finally {
     hostLoading.value = false
   }
@@ -224,7 +257,14 @@ async function submitHostApply() {
     const data = await post<HostUpdateView>('/api/host-update/apply', { version, confirmed: true })
     hostUpdate.value = data
     hostConfirm.value = false
-    hostNotice.value = '已确认安装 v' + version + '，宿主正在准备重启。'
+    if (data.phase && data.phase !== 'idle') {
+      hostNotice.value = '已确认安装 v' + version + '，宿主正在准备重启。'
+      hostPollDeadline = Date.now() + 5 * 60 * 1000
+      scheduleHostPoll()
+    } else {
+      hostNotice.value = ''
+      reconcileHostNotice(data)
+    }
   } catch (caught: any) {
     hostError.value = conflictAwareError(caught, '安装更新失败')
   } finally {
@@ -928,6 +968,10 @@ onMounted(() => {
   void loadStartup()
   void loadNetwork()
   void loadCacheModels()
+})
+
+onUnmounted(() => {
+  stopHostPoll()
 })
 </script>
 

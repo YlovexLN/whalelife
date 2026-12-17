@@ -376,9 +376,13 @@ async function loadContext() {
   }
 }
 
+const knowledgeRefreshToken = ref(0)
+
 function onContextUpdated(value: ContextStatus) {
   if (!value || value.id !== activeSessionId.value) return
   sessionContext.value = value
+  // 额度/策略在「上下文与日记」保存后，让「检索与共享空间」也重新读取同一档案的设置。
+  knowledgeRefreshToken.value += 1
   loadCatalog()
 }
 
@@ -811,7 +815,7 @@ onMounted(() => {
 
   <!-- 记忆检索与共享空间 -->
   <section v-else-if="activeTab === 'knowledge'" class="@container">
-    <MemoryKnowledgePanel v-if="activeSessionId" :session-id="activeSessionId" />
+    <MemoryKnowledgePanel v-if="activeSessionId" :session-id="activeSessionId" :refresh-token="knowledgeRefreshToken" @saved="loadContext" />
     <Card v-else><CardContent class="py-10 text-center text-xs text-muted-foreground">暂无可选会话档案。</CardContent></Card>
   </section>
 

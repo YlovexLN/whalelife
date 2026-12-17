@@ -109,6 +109,15 @@ let fileInputEl: HTMLInputElement | null = null
 let resizeObserver: ResizeObserver | undefined
 // 本轮补充（append）在途记录：messageId -> 原文，回执失败时据此把原文放回输入框。
 const pendingAppends = new Map<string, string>()
+// 补充发起时所属会话：回执晚到时据此判断要不要恢复进当前输入框。
+const pendingAppendSessions = new Map<string, string>()
+// 未送达的补充按会话保存原文，切回原会话时提示可恢复，不自动拼进别的会话。
+const unsentAppends = new Map<string, string[]>()
+const unsentAppendsVersion = ref(0)
+const currentUnsentAppends = computed(() => {
+  unsentAppendsVersion.value
+  return pendingUnsentFor(sessionId.value)
+})
 
 // ---- 按会话隔离的输入草稿 ----
 // 每个会话各自保存未发送的文字与图片草稿；切换会话不会把 A 的草稿带进 B 发出去。
@@ -838,11 +847,16 @@ function handleReasoning(data: any) {
   scheduleStick()
 }
 
-// 本轮补充回执：accepted/duplicate 只提示并保留回显；其余状态撤掉回显、把原文放回输入框。
+// 本轮补充回执：accepted/duplicate 只提示并保留回显；其余状态撤掉回显，
+// 原文只在发起时所属会话仍为当前会话时放回输入框，否则存进该会话待恢复列表。
 function handleAppendResult(data: any) {
   const messageId = typeof data.messageId === "string" ? data.messageId : ""
   const original = messageId ? pendingAppends.get(messageId) ?? "" : ""
-  if (messageId) pendingAppends.delete(messageId)
+  const origin = messageId ? pendingAppendSessions.get(messageId) ?? "" : ""
+  if (messageId) {
+    pendingAppends.delete(messageId)
+    pendingAppendSessions.delete(messageId)
+  }
   const status = typeof data.status === "string" ? data.status : ""
   if (status === "accepted") {
     hint.value = "已并入本轮"
@@ -861,11 +875,45 @@ function handleAppendResult(data: any) {
   } else {
     message = typeof data.error === "string" && data.error ? data.error : "这笔补充没有送达，可以重发"
   }
-  turnError.value = message
   if (messageId) removeNudgeEcho(messageId)
   // 服务端在未受理时会把原文回传，优先用本地记录，回执 text 兜底。
   const restore = original || (typeof data.text === "string" ? data.text : "")
+  if (origin && origin !== sessionId.value) {
+    // 回执晚到且已切换会话：留在原会话，不拼进当前会话的草稿。
+    if (restore) queueUnsentAppend(origin, restore)
+    hint.value = "原会话有一句补充没送进去，切回该会话可恢复。"
+    return
+  }
+  turnError.value = message
   restoreToComposer(restore)
+}
+
+function queueUnsentAppend(session: string, text: string) {
+  if (!session || !text) return
+  const list = unsentAppends.get(session) ?? []
+  if (list.includes(text)) return
+  unsentAppends.set(session, list.concat(text))
+  unsentAppendsVersion.value += 1
+}
+
+// 切回原会话时把未送达的补充提示出来，由用户决定是否恢复进输入框。
+function pendingUnsentFor(session: string) {
+  return unsentAppends.get(session) ?? []
+}
+
+function restoreUnsentAppend(session: string, text: string) {
+  const list = (unsentAppends.get(session) ?? []).filter((item) => item !== text)
+  if (list.length) unsentAppends.set(session, list)
+  else unsentAppends.delete(session)
+  unsentAppendsVersion.value += 1
+  if (session === sessionId.value) restoreToComposer(text)
+}
+
+function discardUnsentAppend(session: string, text: string) {
+  const list = (unsentAppends.get(session) ?? []).filter((item) => item !== text)
+  if (list.length) unsentAppends.set(session, list)
+  else unsentAppends.delete(session)
+  unsentAppendsVersion.value += 1
 }
 
 function removeNudgeEcho(messageId: string) {
@@ -1184,7 +1232,6 @@ async function selectSession(nextId: string) {
   turnError.value = ""
   hint.value = ""
   attachError.value = ""
-  pendingAppends.clear()
   try {
     // POST /api/session/current { id } 会校验会话存在且未删除，并把它设为服务端当前会话（core/memory.ts currentSession）。
     const result = await post<{ id?: string }>("/api/session/current", { id: nextId })
@@ -1214,7 +1261,6 @@ async function createSession() {
   turnError.value = ""
   hint.value = ""
   attachError.value = ""
-  pendingAppends.clear()
   try {
     // { create: true } 新建会话并设为当前会话（core/web.ts /api/session/current）。
     const result = await post<{ id?: string }>("/api/session/current", { create: true })
@@ -1314,6 +1360,7 @@ function sendAppend() {
   }
   const messageId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
   pendingAppends.set(messageId, text)
+  pendingAppendSessions.set(messageId, sessionId.value)
   // 本地回显这条补充：本轮结束后按 messageId 与历史核对，已落库用历史行，否则保留回显。
   messages.value.push({
     key: "n_" + messageId,
@@ -1663,6 +1710,26 @@ onUnmounted(() => {
         <p v-if="turnError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ turnError }}</p>
         <p v-if="hint" role="status" class="mb-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground break-all">{{ hint }}</p>
         <p v-if="attachError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ attachError }}</p>
+
+        <!-- 未送达的补充：只留在原会话，切回来时可恢复或丢弃 -->
+        <div
+          v-if="currentUnsentAppends.length"
+          class="mb-2 flex flex-col gap-1.5 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs leading-relaxed text-warning"
+          role="region"
+          aria-label="未送达的补充"
+        >
+          <div
+            v-for="text in currentUnsentAppends"
+            :key="text"
+            class="flex flex-wrap items-center justify-between gap-2"
+          >
+            <span class="min-w-0 flex-1 break-all">有一句补充没送进去：{{ text }}</span>
+            <span class="flex shrink-0 items-center gap-2">
+              <Button variant="outline" size="sm" @click="restoreUnsentAppend(sessionId, text)">放回输入框</Button>
+              <Button variant="ghost" size="sm" @click="discardUnsentAppend(sessionId, text)">丢弃</Button>
+            </span>
+          </div>
+        </div>
 
         <!-- 待确认附件：断线或未确认轮次的图片与配文，可恢复或丢弃 -->
         <div

@@ -92,6 +92,17 @@ test("社区安装计划必须与目录条目同仓库并带版本与计划键",
   assert.deepEqual(storePlan.communityPlanFor(entry, [installed]), installed);
 });
 
+test("同 ID 异仓库：冲突条目不再单列计划卡，也不提供一键安装", () => {
+  const entry = { id: "paper", repository: "https://github.com/example/paper" };
+  const same = { id: "paper", repository: entry.repository, action: "install", version: "1.2.0", planKey: "key" };
+  const other = { ...same, repository: "https://github.com/other/paper" };
+  assert.equal(storePlan.repositoryConflictIds([entry], [same]).size, 0);
+  assert.deepEqual([...storePlan.repositoryConflictIds([entry], [other])], ["paper"]);
+  assert.deepEqual([...storePlan.repositoryConflictIds([entry], [same, other])], ["paper"]);
+  // 目录里没有该条目时不算冲突（允许展示本机/已下架计划）。
+  assert.equal(storePlan.repositoryConflictIds([], [other]).size, 0);
+});
+
 test("卸载预览列出备份文件数、备份目录与额外添加的子插件", () => {
   const notes = storePlan.removalBackupNotes({
     directory: ".artifacts/plugin-uninstall-backups/x",

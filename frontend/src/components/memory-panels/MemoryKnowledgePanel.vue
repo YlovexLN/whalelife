@@ -29,7 +29,9 @@ import {
   pageNumbers as pageNumberList,
 } from '@/lib/paging'
 
-const props = defineProps<{ sessionId: string }>()
+const props = withDefaults(defineProps<{ sessionId: string; refreshToken?: number }>(), { refreshToken: 0 })
+// 保存额度或空间后通知外层刷新同一档案的上下文，避免两个入口显示不一致。
+const emit = defineEmits<{ (event: 'saved'): void }>()
 
 type SpaceItem = { id: string; name?: string; joined?: boolean }
 type KnowledgeItem = Record<string, any>
@@ -108,6 +110,9 @@ const unlimitedMemoryTokens = ref(false)
 const settingsSaving = ref(false)
 
 let requestSeq = 0
+// 数据当前所属档案：只有与 props.sessionId 一致时表单和加入/退出才可用。
+const loadedSessionId = ref('')
+const dataReady = computed(() => Boolean(data.value) && loadedSessionId.value === props.sessionId)
 
 const items = computed<KnowledgeItem[]>(() => (Array.isArray(data.value?.items) ? data.value.items : []))
 const spaces = computed<SpaceItem[]>(() => (Array.isArray(data.value?.spaces) ? data.value.spaces : []))
@@ -151,25 +156,40 @@ function syncSettingsForm(settings?: KnowledgeSettings) {
   unlimitedMemoryTokens.value = settings?.unlimited_memory_tokens === true
 }
 
+function resetForSession() {
+  data.value = null
+  loadedSessionId.value = ''
+  shareRecordId.value = ''
+  shareSpaceId.value = ''
+  notice.value = ''
+  error.value = ''
+  pageError.value = ''
+}
+
 async function load() {
   if (!props.sessionId) return
+  const target = props.sessionId
   const seq = ++requestSeq
   loading.value = true
   error.value = ''
   try {
     const params = new URLSearchParams({
-      id: props.sessionId,
+      id: target,
       query: query.value,
       archived: String(includeArchived.value),
       offset: String(offset.value),
       limit: String(pageSize.value),
     })
     const res = await api<KnowledgeResponse>('/api/memory/knowledge?' + params.toString())
-    if (seq !== requestSeq) return
+    if (seq !== requestSeq || props.sessionId !== target) return
     data.value = res
+    loadedSessionId.value = target
     syncSettingsForm(res.settings)
   } catch (caught: any) {
-    if (seq !== requestSeq) return
+    if (seq !== requestSeq || props.sessionId !== target) return
+    // 读取失败时清掉旧档案的数据，避免用上一个档案的空间与额度继续操作。
+    data.value = null
+    loadedSessionId.value = ''
     error.value = String(caught?.message ?? '无法读取记忆检索与空间')
   } finally {
     if (seq === requestSeq) loading.value = false
@@ -177,11 +197,16 @@ async function load() {
 }
 
 watch(() => props.sessionId, () => {
+  resetForSession()
   offset.value = 0
-  shareRecordId.value = ''
-  notice.value = ''
   load()
 }, { immediate: true })
+
+// 「上下文与日记」保存了额度或策略后，外层会递增 refreshToken，这里重新读取同一档案的设置。
+watch(() => props.refreshToken, (next, previous) => {
+  if (!next || next === previous || !props.sessionId) return
+  load()
+})
 
 function submitSearch() {
   query.value = queryDraft.value.trim()
@@ -287,7 +312,8 @@ async function createSpace() {
 }
 
 async function toggleSpace(spaceId: string) {
-  if (!props.sessionId || !data.value || spaceBusy.value) return
+  const target = props.sessionId
+  if (!target || !data.value || !dataReady.value || spaceBusy.value) return
   spaceBusy.value = true
   error.value = ''
   notice.value = ''
@@ -298,7 +324,7 @@ async function toggleSpace(spaceId: string) {
     else memberships.add(spaceId)
     const s = data.value.settings ?? {}
     await post('/api/memory/settings', {
-      id: props.sessionId,
+      id: target,
       settings: {
         enabled: s.enabled !== false,
         half_life_days: s.half_life_days ?? 30,
@@ -306,9 +332,12 @@ async function toggleSpace(spaceId: string) {
       },
       memberships: [...memberships],
     })
+    if (props.sessionId !== target) return
     notice.value = wasJoined ? '所选会话已退出该共享空间。' : '所选会话已加入该共享空间。'
     await load()
+    emit('saved')
   } catch (caught: any) {
+    if (props.sessionId !== target) return
     error.value = String(caught?.message ?? '更新共享空间归属失败')
   } finally {
     spaceBusy.value = false
@@ -316,7 +345,8 @@ async function toggleSpace(spaceId: string) {
 }
 
 async function saveSettings() {
-  if (!props.sessionId || !data.value || settingsSaving.value) return
+  const target = props.sessionId
+  if (!target || !data.value || !dataReady.value || settingsSaving.value) return
   settingsSaving.value = true
   error.value = ''
   notice.value = ''
@@ -331,7 +361,7 @@ async function saveSettings() {
       budget.unlimited_memory_tokens = unlimitedMemoryTokens.value
     }
     await post('/api/memory/settings', {
-      id: props.sessionId,
+      id: target,
       settings: {
         enabled: recallEnabled.value,
         half_life_days: Number(halfLifeDays.value),
@@ -340,9 +370,13 @@ async function saveSettings() {
       },
       memberships: [...joinedSpaceIds.value],
     })
+    if (props.sessionId !== target) return
     notice.value = '自动检索与整理额度设置已保存。'
     await load()
+    // 额度设置与「上下文与日记」共用同一份档案配置，保存后通知外层重新读取。
+    emit('saved')
   } catch (caught: any) {
+    if (props.sessionId !== target) return
     error.value = String(caught?.message ?? '保存记忆设置失败')
   } finally {
     settingsSaving.value = false
@@ -354,6 +388,9 @@ async function saveSettings() {
   <div class="flex flex-col gap-6">
     <Alert v-if="error" tone="danger" role="alert">{{ error }}</Alert>
     <Alert v-if="notice" tone="success" role="status">{{ notice }}</Alert>
+    <Alert v-else-if="!dataReady && !loading" tone="warning" role="status">
+      尚未读取到当前档案的记忆设置，保存与加入/退出共享空间暂不可用；请点击「刷新」重新读取。
+    </Alert>
 
     <div class="grid grid-cols-1 gap-6 @4xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
       <!-- 左侧：记忆检索列表 -->
@@ -545,7 +582,7 @@ async function saveSettings() {
                 <Button
                   size="sm"
                   :variant="joinedSpaceIds.has(space.id) ? 'outline' : 'default'"
-                  :disabled="spaceBusy"
+                  :disabled="spaceBusy || !dataReady"
                   @click="toggleSpace(space.id)"
                 >{{ joinedSpaceIds.has(space.id) ? '退出' : '加入' }}</Button>
               </li>
@@ -562,28 +599,28 @@ async function saveSettings() {
             <form class="flex flex-col gap-3" @submit.prevent="saveSettings">
               <div class="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
                 <span class="text-xs font-medium">启用自动记忆召回</span>
-                <Switch v-model="recallEnabled" :disabled="settingsSaving" aria-label="启用自动记忆召回" />
+                <Switch v-model="recallEnabled" :disabled="settingsSaving || !dataReady" aria-label="启用自动记忆召回" />
               </div>
               <div class="grid grid-cols-2 gap-3">
                 <div class="flex flex-col gap-1">
                   <label for="mem-half-life" class="text-xs font-medium">半衰期（天）</label>
-                  <Input id="mem-half-life" v-model="halfLifeDays" type="number" class="h-8 text-xs" :disabled="settingsSaving" />
+                  <Input id="mem-half-life" v-model="halfLifeDays" type="number" class="h-8 text-xs" :disabled="settingsSaving || !dataReady" />
                 </div>
                 <div class="flex flex-col gap-1">
                   <label for="mem-recall-tokens" class="text-xs font-medium">检索上限（token）</label>
-                  <Input id="mem-recall-tokens" v-model="recallTokens" type="number" class="h-8 text-xs" :disabled="settingsSaving" />
+                  <Input id="mem-recall-tokens" v-model="recallTokens" type="number" class="h-8 text-xs" :disabled="settingsSaving || !dataReady" />
                 </div>
               </div>
               <div class="flex flex-col gap-1">
                 <label for="mem-daily-limit" class="text-xs font-medium">每日整理额度（token）</label>
-                <Input id="mem-daily-limit" v-model="dailyMemoryTokens" type="number" class="h-8 text-xs" :disabled="settingsSaving || unlimitedMemoryTokens" />
+                <Input id="mem-daily-limit" v-model="dailyMemoryTokens" type="number" class="h-8 text-xs" :disabled="settingsSaving || !dataReady || unlimitedMemoryTokens" />
               </div>
               <div class="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
                 <span class="text-xs font-medium">不限制每日整理额度</span>
-                <Switch v-model="unlimitedMemoryTokens" :disabled="settingsSaving" aria-label="不限制每日整理额度" />
+                <Switch v-model="unlimitedMemoryTokens" :disabled="settingsSaving || !dataReady" aria-label="不限制每日整理额度" />
               </div>
               <div class="flex justify-end">
-                <Button size="sm" type="submit" :disabled="settingsSaving">
+                <Button size="sm" type="submit" :disabled="settingsSaving || !dataReady">
                   <Icon name="check" />{{ settingsSaving ? '保存中…' : '保存记忆设置' }}
                 </Button>
               </div>

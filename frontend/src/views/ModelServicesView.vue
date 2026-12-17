@@ -1318,6 +1318,15 @@ function stageLabel(stage?: string) {
 // 兼容性探测最多调用模型 4 次并产生用量；可随时取消（中止请求后服务端会取消未完成的检测）。
 let compatAbort: AbortController | null = null
 
+// 用于判断探测期间草稿是否变化：连接协议/地址/密钥、模型标识与参数都算。
+function compatibilityProbeSignature(model: ModelRow) {
+  const provider = providerForModel(model)
+  return JSON.stringify({
+    provider: provider ? providerDraftPayload(provider) : null,
+    model: modelDraftPayload(model),
+  })
+}
+
 function cancelCompatibility() {
   compatAbort?.abort()
 }
@@ -1343,11 +1352,20 @@ async function probeCompatibility(model: ModelRow) {
   delete compatResults.value[key]
   const controller = new AbortController()
   compatAbort = controller
+  // 记录发起探测时的连接与模型参数：回包时若草稿已改动，丢弃过期结果，不写进新配置。
+  const probeSnapshot = compatibilityProbeSignature(model)
   try {
     const raw = await post<any>('/api/model-config/compatibility', {
       provider: providerDraftPayload(provider),
       model: modelDraftPayload(model),
     }, { signal: controller.signal })
+    if (compatibilityProbeSignature(model) !== probeSnapshot) {
+      compatResults.value[key] = {
+        verified: false,
+        message: '探测期间模型配置已变化，已丢弃这次结果；请用当前草稿重新探测。',
+      }
+      return
+    }
     const verified = raw?.verified === true
     const usage = raw?.usage ?? {}
     const diagnostic = raw?.diagnostic ?? {}

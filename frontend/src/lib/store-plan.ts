@@ -47,6 +47,23 @@ export function communityPlanFor<T extends PlanLike>(
   return plan
 }
 
+/**
+ * 目录里已存在同 ID 条目、但计划来自另一个仓库的条目 ID 集合。
+ * 这类条目不应再单列一张计划卡，也不应提供一键安装，避免出现歧义入口。
+ */
+export function repositoryConflictIds(
+  entries: readonly (CatalogLike & { id: string })[],
+  plans: readonly PlanLike[],
+): Set<string> {
+  const ids = new Set<string>()
+  for (const entry of entries) {
+    if (plans.some((plan) => plan.id === entry.id && !sameRepository(entry.repository, plan.repository))) {
+      ids.add(entry.id)
+    }
+  }
+  return ids
+}
+
 export interface NamedPluginLike { id: string; name?: string }
 
 export interface RemovalBackupLike {

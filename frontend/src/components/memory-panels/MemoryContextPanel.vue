@@ -70,7 +70,10 @@ const contextMatches = computed(() =>
 )
 const budgetChoiceRequired = computed(() => props.context?.diary?.budget_choice_required === true)
 const showBudgetControls = computed(() =>
-  budgetChoiceRequired.value || Number.isFinite(props.context?.diary?.daily_memory_tokens),
+  budgetChoiceRequired.value ||
+  Number.isFinite(props.context?.diary?.daily_memory_tokens) ||
+  // 已设为「不限额」时主干不再返回每日额度，这里仍要显示选择器，才能改回限额。
+  props.context?.diary?.budget_unlimited === true,
 )
 
 function resetForm() {

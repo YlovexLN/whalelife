@@ -19,7 +19,7 @@ import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import { api, post } from '@/lib/api'
 import { marketTarget } from '@/lib/router'
-import { communityPlanFor as communityPlanForEntry, removalBackupNotes } from '@/lib/store-plan'
+import { communityPlanFor as communityPlanForEntry, removalBackupNotes, repositoryConflictIds } from '@/lib/store-plan'
 
 const emit = defineEmits<{ (event: 'refresh'): void }>()
 
@@ -339,6 +339,17 @@ function isOfficialBuild(runtimeId: string) {
   return asArray(official.value?.recognizedRuntimeIds).some((id) => id === runtimeId)
 }
 
+// 仓库指纹：只用于区分同 ID 不同来源的卡片 key，不参与任何请求。
+function repositoryFingerprint(repository: string) {
+  const value = repository.trim()
+  if (!value) return 'none'
+  let hash = 0
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash * 31 + value.charCodeAt(index)) % 0xffffffff
+  }
+  return hash.toString(36)
+}
+
 function makeRow(source: Source, entry: CatalogEntry | null, plan: Plan | null, installedHint = ''): Row {
   const id = text(plan?.id) || text(entry?.id)
   const runtimeId = text(plan?.runtimeId) || id
@@ -346,7 +357,8 @@ function makeRow(source: Source, entry: CatalogEntry | null, plan: Plan | null, 
   const installed = plan?.installed === true || Boolean(installedHint) || plan?.action === 'installed'
   const listedVersion = text(entry?.version) || (installed ? '' : text(plan?.version))
   return {
-    key: source + ':' + runtimeId,
+    // 同 ID 可能同时存在目录条目（甲仓库）与本地计划（乙仓库）：key 带上仓库指纹，避免两张卡共用同一个 key。
+    key: source + ':' + runtimeId + ':' + repositoryFingerprint(text(entry?.repository) || text(plan?.repository)),
     id,
     runtimeId,
     source,
@@ -402,8 +414,17 @@ function communityPlanFor(entry: CatalogEntry): Plan | null {
   return communityPlanForEntry(entry, communityPlans.value)
 }
 
+// 目录条目存在同 ID 但仓库不同的计划：仓库冲突时不提供一键安装，避免把乙的 planKey 用到甲的条目上。
+const communityConflictIds = computed(() =>
+  repositoryConflictIds(
+    catalogCommunity.value.filter((entry) => typeof entry.id === 'string' && entry.id) as (CatalogEntry & { id: string })[],
+    communityPlans.value,
+  ),
+)
+
 const communityRows = computed<Row[]>(() => {
   const used = new Set<string>()
+  const catalogIds = new Set(catalogCommunity.value.map((entry) => entry.id))
   const rows: Row[] = []
   for (const entry of catalogCommunity.value) {
     const plan = communityPlanFor(entry)
@@ -412,7 +433,10 @@ const communityRows = computed<Row[]>(() => {
   }
   for (const plan of communityPlans.value) {
     if (used.has(plan.id)) continue
-    // 目录里没有该条目：仍展示本机计划（可能已下架），但不允许把别的仓库计划挂到目录条目上。
+    // 目录里已有同 ID 条目但仓库对不上：不再单列一张计划卡，避免出现两个同名条目的歧义入口。
+    if (catalogIds.has(plan.id)) continue
+    if (communityConflictIds.value.has(plan.id)) continue
+    // 目录里没有该条目：仍展示本机计划（可能已下架）。
     rows.push(makeRow('community', null, plan))
   }
   return rows
@@ -527,11 +551,11 @@ function badgeTone(row: Row): 'success' | 'warning' | 'destructive' | 'outline' 
   return 'outline'
 }
 
-// 已安装且没有更新时，卸载入口必须始终可达：官方取列表计划，社区走管理列表与卸载预览。
+// 已安装条目始终允许请求卸载预览（与旧控制台一致：本地改过的官方插件 recognized=false、action=null，
+// 但独立卸载预览仍能给出带备份的计划）。能否真正卸载以主干预览结果为准。
 function canUninstall(row: Row) {
-  if (!row.installed && row.action !== 'installed') return false
-  if (row.action === 'uninstall' || row.action === 'installed') return true
-  return row.source === 'community' && !row.hasPlan
+  if (!row.installed && row.action !== 'installed' && row.action !== 'uninstall') return false
+  return true
 }
 
 function toggle(key: string) {
