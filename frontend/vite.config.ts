@@ -12,6 +12,8 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   base: "/ui/",
   plugins: [vue(), tailwindcss()],
+  // 保留产物中的版权与 SPDX 注释（Vite 默认 legalComments: "none" 会删除）。
+  esbuild: { legalComments: "inline" },
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -28,6 +30,8 @@ export default defineConfig({
         entryFileNames: "console.js",
         chunkFileNames: "[name].js",
         assetFileNames: "[name][extname]",
+        // 构建产物随主仓跟踪，保留版权与 SPDX 声明（仓库规则会检查新增 JS 源码）。
+        banner: "/*! Copyright (c) 2026 iinukami and contributors.\n * SPDX-License-Identifier: AGPL-3.0-only\n * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.\n */",
       },
     },
   },
