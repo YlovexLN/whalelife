@@ -29,7 +29,8 @@ const connectionText = computed(() => {
     <div class="flex min-w-0 items-center gap-3">
       <button
         type="button"
-        class="grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground lg:hidden"
+        data-hit="compact"
+        class="relative grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground transition-colors before:absolute before:left-1/2 before:top-1/2 before:size-11 before:-translate-x-1/2 before:-translate-y-1/2 before:content-[''] hover:bg-accent hover:text-accent-foreground lg:hidden"
         aria-label="切换导航栏"
         @click="emit('toggle-sidebar')"
       >
@@ -49,7 +50,8 @@ const connectionText = computed(() => {
       </span>
       <button
         type="button"
-        class="grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+        data-hit="compact"
+        class="relative grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground transition-colors before:absolute before:left-1/2 before:top-1/2 before:size-11 before:-translate-x-1/2 before:-translate-y-1/2 before:content-[''] hover:bg-accent hover:text-accent-foreground"
         aria-label="刷新状态"
         title="刷新状态"
         @click="emit('refresh')"

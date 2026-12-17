@@ -1451,7 +1451,8 @@ onUnmounted(() => {
             <img :src="att.dataUrl" :alt="att.name" class="size-full object-cover" />
             <button
               type="button"
-              class="absolute right-0.5 top-0.5 grid size-5 place-items-center rounded-full bg-destructive text-destructive-foreground transition-opacity hover:opacity-90"
+              data-hit="compact"
+              class="absolute right-0.5 top-0.5 grid size-5 place-items-center rounded-full bg-destructive text-destructive-foreground transition-opacity before:absolute before:left-1/2 before:top-1/2 before:size-11 before:-translate-x-1/2 before:-translate-y-1/2 before:content-[''] hover:opacity-90"
               :aria-label="'移除图片 ' + att.name"
               @click="removeAttachment(att.id)"
             >

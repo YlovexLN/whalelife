@@ -134,9 +134,11 @@
     background-color: var(--color-primary-soft);
     color: var(--color-accent-foreground);
   }
-  /* 规范 5.3：粗指针设备最小命中区域 44px。 */
+  /* 规范 5.3：粗指针设备最小命中区域 44px。
+   * 开关等紧凑控件用 data-hit="compact" 退出高度拉伸：它们自带 44px 透明命中区，
+   * 强行拉高会把 36×20 的圆角轨道挤成竖直胶囊。 */
   @media (pointer: coarse) {
-    button,
+    button:not([data-hit="compact"]),
     [role="menuitem"],
     a[href] {
       min-height: 2.75rem;

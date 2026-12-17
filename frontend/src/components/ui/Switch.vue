@@ -16,9 +16,12 @@ const props = withDefaults(defineProps<{ modelValue?: boolean; disabled?: boolea
 })
 const emit = defineEmits<{ (event: 'update:modelValue', value: boolean): void }>()
 
+// 视觉轨道固定 36×20；触屏命中区由 before 伪元素扩到 44×44，
+// 避免全局 44px 规则把 rounded-full 拉成竖直胶囊。
 const classes = computed(() =>
   cn(
     'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors',
+    'before:absolute before:left-1/2 before:top-1/2 before:size-11 before:-translate-x-1/2 before:-translate-y-1/2 before:content-[""]',
     props.modelValue ? 'bg-primary' : 'bg-input',
     props.disabled && 'cursor-not-allowed opacity-50',
     props.class,
@@ -29,6 +32,7 @@ const classes = computed(() =>
 <template>
   <SwitchRoot
     :id="id"
+    data-hit="compact"
     :model-value="modelValue"
     :disabled="disabled"
     :class="classes"
