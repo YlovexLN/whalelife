@@ -101,7 +101,7 @@ const samplePersona = {
 }
 
 const sampleFacts = {
-  text: "- 用户偏好中文回答\n- 主要使用 Node 24 与 pnpm\n- 项目位于 /workspace/whalelife",
+  text: "- 用户偏好中文回答\n- 主要使用 Node 24 与 pnpm\n- 项目位于当前工作目录",
   revision: "facts-rev-1",
   count: 3,
   bytes: 96,
