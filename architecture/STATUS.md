@@ -162,7 +162,7 @@ manifest.apiVersion 在 import 之前检查，省略仍按旧1.x兼容；公开C
 - 真正的未捕获异常仍记录并退出，不将业务异常中的`EPIPE`一概忽略。退出流程防重入，正常信号、关闭异常和启动失败均有10秒退出兜底；截止依赖主线程事件循环可调度，不是对同步死循环的进程外强杀机制。
 - off禁止工具，full按授权执行；ask中可直接放行的调用可运行，需要批准的调用没有队列和批准界面，目前拒绝。full不等于操作系统提权，也不能绕过数据规则。
 - 控制台已有概览、模型服务、使用配置、人格、对话、记忆、插件管理、插件商店、日志和系统设置。插件管理只展示扩展；运行数按实际状态统计，模型数使用有效配置过滤口径。内置核心服务单独展示，不提供启停。
-- 控制台前端正在按[UI 设计规范](UI-SPEC.md)迁移到 `frontend/`（pnpm + Vue 3.6 Vapor + Tailwind v4），构建产物输出到 `core/ui/console.js`、`core/ui/style.css` 与 `core/ui/theme-init.js`；旧 `core/ui/app.js` 等原生模块仍保留，入口由 `core/ui/index.html` 决定。迁移期间两套代码并存，回退只需还原入口。
+- 控制台前端正在按[UI 设计规范](UI-SPEC.md)迁移到 `frontend/`（pnpm + Vue 3.6 Vapor + Tailwind v4），构建产物输出到 `core/ui/console.js`、`core/ui/style.css`、`core/ui/theme-init.js`、`core/ui/plugin-base.css` 与 `core/ui/plugin-theme.js`；旧 `core/ui/app.js` 等原生模块仍保留，入口由 `core/ui/index.html` 决定。迁移期间两套代码并存，回退只需还原入口。
 - 插件页面可自动出现在设置按钮/导航中，停用后移除；页面容器不是恶意代码沙箱。
 - 插件页面 UI 规范见[插件 UI 规范](PLUGIN-UI-SPEC.md)：小插件可使用宿主公开的 `/ui/plugin-base.css` 与 `/ui/plugin-theme.js` 轻量基座快速获得响应式与明暗适配；自定义 UI 插件保留自己的风格和布局，只需遵守响应式、iframe 容器与主题可读性基线。新控制台会向同源插件 iframe 同步主题变更。
 - HTTP 和 WebSocket 有登录及来源校验，默认本机访问。概览可选择网卡开放局域网访问，并单独设置或移除本机与局域网共用的访问密码。当前会话选择及记忆在服务端；浏览器本地旧ID仅供首次迁移，后续以主干选择为准。
