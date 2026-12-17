@@ -57,18 +57,47 @@ const saving = ref(false)
 const retrying = ref(false)
 const error = ref('')
 const notice = ref('')
+// 表单当前对应的档案 ID：只有与 props.sessionId 一致时才允许保存。
+const formSessionId = ref('')
 
 const meter = computed(() => describeContextMeter(props.context))
 const diaryState = computed(() => describeDiaryState(props.context))
 const hasPolicy = computed(() => Boolean(props.context?.policy))
+const contextMatches = computed(() =>
+  Boolean(props.context) &&
+  props.context?.id === props.sessionId &&
+  formSessionId.value === props.sessionId,
+)
 const budgetChoiceRequired = computed(() => props.context?.diary?.budget_choice_required === true)
 const showBudgetControls = computed(() =>
   budgetChoiceRequired.value || Number.isFinite(props.context?.diary?.daily_memory_tokens),
 )
 
+function resetForm() {
+  historyScope.value = 'persona'
+  historyEnabled.value = true
+  includeFacts.value = true
+  diaryEnabled.value = false
+  diaryBudgetMode.value = 'default'
+  diaryDailyLimit.value = String(DEFAULT_DIARY_LIMIT)
+  triggerPercent.value = '80'
+  targetPercent.value = '50'
+  diaryRetryOnLength.value = false
+  formSessionId.value = ''
+}
+
 function syncFromContext(ctx: ContextStatus | null) {
+  // 只接受属于当前所选档案的上下文，避免把上一个档案的设置写进表单。
+  if (!ctx || ctx.id !== props.sessionId) {
+    resetForm()
+    return
+  }
   const policy = ctx?.policy
-  if (!policy) return
+  if (!policy) {
+    resetForm()
+    formSessionId.value = ctx.id
+    return
+  }
   historyScope.value = policy.history_scope === 'persona' ? 'persona' : 'session'
   historyEnabled.value = isHistoryEnabled(policy)
   includeFacts.value = policy.include_facts === true
@@ -85,6 +114,7 @@ function syncFromContext(ctx: ContextStatus | null) {
     : daily === DEFAULT_DIARY_LIMIT
       ? 'default'
       : 'limited'
+  formSessionId.value = ctx.id
 }
 
 watch(() => props.context, (value) => {
@@ -92,9 +122,12 @@ watch(() => props.context, (value) => {
 }, { immediate: true })
 
 watch(() => props.sessionId, () => {
+  // 切换档案时立刻丢弃旧表单，读取新档案完成前不允许保存。
+  resetForm()
   error.value = ''
   notice.value = ''
-})
+  if (props.context && props.context.id === props.sessionId) syncFromContext(props.context)
+}, { immediate: true })
 
 function restoreDefaults() {
   triggerPercent.value = '80'
@@ -102,7 +135,8 @@ function restoreDefaults() {
 }
 
 async function savePolicy() {
-  if (!props.sessionId || saving.value) return
+  const targetId = props.sessionId
+  if (!targetId || saving.value || !contextMatches.value) return
   error.value = ''
   notice.value = ''
   const trigger = Number(triggerPercent.value)
@@ -143,7 +177,7 @@ async function savePolicy() {
   saving.value = true
   try {
     const payload: Record<string, unknown> = {
-      id: props.sessionId,
+      id: targetId,
       context: {
         history_enabled: historyEnabled.value,
         include_facts: includeFacts.value,
@@ -156,9 +190,15 @@ async function savePolicy() {
     }
     if (diaryBudget) payload.diary_budget = diaryBudget
     const updated = await post<ContextStatus>('/api/session/context', payload)
+    if (props.sessionId !== targetId) return
+    if (!updated || (typeof updated.id === 'string' && updated.id !== targetId)) {
+      error.value = '保存回包与当前档案不一致，请重新读取后再试。'
+      return
+    }
     notice.value = '所选档案的上下文设置已保存，该会话下一轮起生效。'
     emit('updated', updated)
   } catch (caught: any) {
+    if (props.sessionId !== targetId) return
     error.value = String(caught?.message ?? '保存上下文设置失败')
   } finally {
     saving.value = false
@@ -166,15 +206,18 @@ async function savePolicy() {
 }
 
 async function retryDiary() {
-  if (!props.sessionId || retrying.value) return
+  const targetId = props.sessionId
+  if (!targetId || retrying.value || !contextMatches.value) return
   retrying.value = true
   error.value = ''
   notice.value = ''
   try {
-    await post('/api/memory/diary/retry', { id: props.sessionId })
+    await post('/api/memory/diary/retry', { id: targetId })
+    if (props.sessionId !== targetId) return
     notice.value = '已提交恢复日记整理请求。'
     emit('reload')
   } catch (caught: any) {
+    if (props.sessionId !== targetId) return
     error.value = String(caught?.message ?? '恢复日记整理失败')
   } finally {
     retrying.value = false
@@ -204,7 +247,7 @@ async function retryDiary() {
       <p v-if="loading && !context" class="text-xs text-muted-foreground">正在读取上下文状态…</p>
       <Alert v-else-if="loadError" tone="danger" role="alert">{{ loadError }}</Alert>
 
-      <template v-else-if="context">
+      <template v-else-if="context && contextMatches">
         <!-- 上下文占用条 -->
         <div class="flex flex-col gap-2 rounded-lg border border-border bg-muted/35 p-3">
           <div class="flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs">
@@ -318,7 +361,7 @@ async function retryDiary() {
             <p class="text-xs text-muted-foreground tabular-nums">
               当前范围内有 {{ formatTokenCount(context.available_messages ?? 0) }} 条有效历史消息（档案共 {{ formatTokenCount(context.stored_messages ?? 0) }} 条）。
             </p>
-            <Button size="sm" type="submit" :disabled="saving || chatBusy">
+            <Button size="sm" type="submit" :disabled="saving || chatBusy || !contextMatches || loading">
               <Icon name="check" />{{ saving ? '保存中…' : '保存上下文设置' }}
             </Button>
           </div>

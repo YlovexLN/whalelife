@@ -44,6 +44,7 @@ import type {
   ProviderDraft,
   ReasoningCompatibility,
 } from '@/lib/model-config'
+import { PROVIDER_TEMPLATES, templateById, type ProviderTemplate } from '@/lib/provider-templates'
 
 const emit = defineEmits<{ (event: 'refresh'): void }>()
 
@@ -76,6 +77,7 @@ const providers = ref<ProviderRow[]>([])
 const models = ref<ModelRow[]>([])
 const presets = ref<PluginModelPreset[]>([])
 const selectedPresetKey = ref('')
+const selectedTemplateId = ref('')
 const providerPresetSelectKey = ref('')
 const appliedPresetNotice = ref('')
 const bindings = ref<Record<string, string | null>>({})
@@ -793,6 +795,71 @@ function applyPresetAsNewDraft(key: string) {
   selectedPresetKey.value = ''
 }
 
+// 内置模板新建：与插件预设共用同一套草稿流程，只是来源换成主干内置模板。
+function templateLabel(template: ProviderTemplate) {
+  const typesText = template.types.map((type) => typeLabels[type] ?? type).join('/')
+  return template.label + (typesText ? '（' + typesText + '）' : '')
+}
+
+function applyTemplateAsNewDraft(id: string) {
+  selectedTemplateId.value = id
+  if (!id || saving.value) return
+  const template = templateById(id)
+  if (!template) return
+  const baseProvider = emptyProvider(providers.value)
+  const providerUiKey = nextKey()
+  const providerRow: ProviderRow = {
+    uiKey: providerUiKey,
+    saved: false,
+    id: baseProvider.id,
+    name: template.label,
+    protocol: template.protocol,
+    base_url: template.baseUrl,
+    enabled: true,
+    timeout_seconds: baseProvider.timeout_seconds,
+    proxy_url: '',
+    has_key: false,
+    api_key: '',
+    clear_key: false,
+  }
+  providers.value.push(providerRow)
+  const createdProvider = providers.value.find((item) => item.uiKey === providerUiKey)
+  if (createdProvider) {
+    editingProviderKey.value = createdProvider.uiKey
+    editingProviderSnapshot.value = cloneProviderRow(createdProvider)
+    editingProviderRemoveOnCancel.value = true
+    deleteProviderKey.value = ''
+    delete providerErrors.value[createdProvider.uiKey]
+  }
+  const modelType = template.types[0] ?? 'chat'
+  const baseModel = emptyModel(models.value, providerRow.id)
+  const modelUiKey = nextKey()
+  models.value.push({
+    uiKey: modelUiKey,
+    saved: false,
+    id: baseModel.id,
+    name: template.label + ' ' + (typeLabels[modelType] ?? modelType),
+    provider: providerRow.id,
+    model: '',
+    type: modelType,
+    enabled: true,
+    parameters: {},
+    dimensions: null,
+    context_window: null,
+  })
+  const createdModel = models.value.find((item) => item.uiKey === modelUiKey)
+  if (createdModel) openModelEditor(createdModel, true)
+  appliedPresetNotice.value =
+    '已按模板创建连接与模型草稿「' +
+    template.label +
+    '」，请核对地址、填写密钥' +
+    (template.example ? '与模型标识（如 ' + template.example + '）' : '与模型标识') +
+    '后保存。' +
+    (template.note ? ' 说明：' + template.note : '')
+  notice.value = appliedPresetNotice.value
+  selectedTemplateId.value = ''
+}
+
 // ---------- 模型操作 ----------
 function addModel() {
   if (saving.value) return
@@ -1248,6 +1315,13 @@ function stageLabel(stage?: string) {
   return stage ?? ''
 }
 
+// 兼容性探测最多调用模型 4 次并产生用量；可随时取消（中止请求后服务端会取消未完成的检测）。
+let compatAbort: AbortController | null = null
+
+function cancelCompatibility() {
+  compatAbort?.abort()
+}
+
 async function probeCompatibility(model: ModelRow) {
   if (compatRunning.value || testingId.value || saving.value) return
   if (!canProbeCompatibility(model)) {
@@ -1267,11 +1341,13 @@ async function probeCompatibility(model: ModelRow) {
   const key = model.uiKey
   compatRunning.value = key
   delete compatResults.value[key]
+  const controller = new AbortController()
+  compatAbort = controller
   try {
     const raw = await post<any>('/api/model-config/compatibility', {
       provider: providerDraftPayload(provider),
       model: modelDraftPayload(model),
-    })
+    }, { signal: controller.signal })
     const verified = raw?.verified === true
     const usage = raw?.usage ?? {}
     const diagnostic = raw?.diagnostic ?? {}
@@ -1301,11 +1377,15 @@ async function probeCompatibility(model: ModelRow) {
     }
     compatResults.value[key] = result
   } catch (caught: any) {
+    const aborted = controller.signal.aborted || caught?.name === 'AbortError'
     compatResults.value[key] = {
       verified: false,
-      message: String(caught?.message ?? '兼容性探测失败'),
+      message: aborted
+        ? '兼容检测已取消，未应用任何设置。'
+        : String(caught?.message ?? '兼容性探测失败'),
     }
   } finally {
+    if (compatAbort === controller) compatAbort = null
     compatRunning.value = ''
   }
 }
@@ -1418,6 +1498,19 @@ onMounted(load)
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
+          <div class="w-full sm:w-56">
+            <Select
+              aria-label="从模板新建连接"
+              :model-value="selectedTemplateId"
+              :disabled="saving || loading"
+              @update:model-value="applyTemplateAsNewDraft"
+            >
+              <option value="">从模板新建连接…</option>
+              <option v-for="template in PROVIDER_TEMPLATES" :key="template.id" :value="template.id">
+                {{ templateLabel(template) }}
+              </option>
+            </Select>
+          </div>
           <div v-if="presets.length" class="w-full sm:w-64">
             <Select
               aria-label="从插件预设新建草稿"
@@ -2027,6 +2120,9 @@ onMounted(load)
                       @click="clearModelCompatibility(model)"
                     >清除已保存兼容性</Button>
                   </div>
+                  <p class="text-[11px] leading-relaxed text-muted-foreground">
+                    兼容性探测最多调用模型 4 次，会产生用量，只使用合成测试，不写入聊天；探测中可随时取消。验证通过后自动填入草稿，保存配置后生效。
+                  </p>
                   <div class="flex items-center justify-between gap-4 border-t border-border/70 pt-2">
                     <div class="min-w-0">
                       <label
@@ -2131,7 +2227,12 @@ onMounted(load)
               >维度 {{ testResults[model.uiKey].dimensions }}</span>
             </Alert>
             <Alert v-if="compatRunning === model.uiKey" tone="info" role="status">
-              正在运行兼容性探测，可能需要较长时间（最多约 180 秒），期间请勿重复操作。
+              <span class="flex flex-wrap items-center justify-between gap-2">
+                <span>正在运行兼容性探测（最多调用模型 4 次，最多约 180 秒），期间请勿重复操作。</span>
+                <Button variant="outline" size="sm" class="shrink-0" @click="cancelCompatibility">
+                  <Icon name="alert" />取消检测
+                </Button>
+              </span>
             </Alert>
             <Alert
               v-if="compatResults[model.uiKey]"

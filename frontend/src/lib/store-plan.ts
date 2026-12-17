@@ -1,0 +1,71 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+
+// 插件商店的安装计划来源校验与卸载说明。纯逻辑，便于在无浏览器环境下回归。
+
+export interface CatalogLike {
+  id?: string
+  repository?: string | null
+}
+
+export interface PlanLike {
+  id?: string
+  repository?: string | null
+  action?: string | null
+  version?: string | null
+  planKey?: string | null
+}
+
+function ref(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/** 目录条目与审核计划必须来自同一仓库。两者都缺失仓库信息时视为无法证明，不算匹配。 */
+export function sameRepository(entryRepository: unknown, planRepository: unknown): boolean {
+  const entry = ref(entryRepository)
+  const plan = ref(planRepository)
+  return Boolean(entry) && Boolean(plan) && entry === plan
+}
+
+/**
+ * 社区计划只有同时满足以下条件才允许挂到目录条目上（可一键安装）：
+ * 1. 与目录条目同 ID；
+ * 2. 与目录条目来自同一仓库（同 ID 异仓库的计划不能复用）；
+ * 3. 安装动作必须带版本与 planKey，否则不是可执行的计划。
+ * 这对应旧控制台 plugin-store.js 的 localPlan 判定。
+ */
+export function communityPlanFor<T extends PlanLike>(
+  entry: CatalogLike & { id: string },
+  plans: readonly T[],
+): T | null {
+  const plan = plans.find((item) => item.id === entry.id) ?? null
+  if (!plan) return null
+  if (!sameRepository(entry.repository, plan.repository)) return null
+  if (plan.action === 'install' && (!ref(plan.version) || !ref(plan.planKey))) return null
+  return plan
+}
+
+export interface NamedPluginLike { id: string; name?: string }
+
+export interface RemovalBackupLike {
+  directory?: string | null
+  fileCount?: number | null
+  extraPlugins?: NamedPluginLike[] | null
+}
+
+/** 卸载确认里的备份说明：备份文件数与目录，以及会一并备份并卸载的额外子插件。 */
+export function removalBackupNotes(backup?: RemovalBackupLike | null): string[] {
+  if (!backup || typeof backup !== 'object') return []
+  const notes: string[] = []
+  if (typeof backup.fileCount === 'number' && Number.isFinite(backup.fileCount)) {
+    const directory = ref(backup.directory)
+    notes.push('先备份 ' + String(backup.fileCount) + ' 个程序文件' + (directory ? '（备份目录 ' + directory + '）' : ''))
+  }
+  const extra = Array.isArray(backup.extraPlugins) ? backup.extraPlugins.filter((item) => item && typeof item.id === 'string') : []
+  if (extra.length) {
+    notes.push('额外添加的子插件也会备份并卸载：' + extra.map((item) => ref(item.name) || item.id).join('、'))
+  }
+  return notes
+}

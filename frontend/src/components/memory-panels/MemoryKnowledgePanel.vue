@@ -20,6 +20,14 @@ import Select from '@/components/ui/Select.vue'
 import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
 import { DEFAULT_DIARY_LIMIT, formatUsageBucket, type UsageBucket } from '@/lib/context-format'
+import {
+  DEFAULT_PAGE_SIZE,
+  isValidPageSize,
+  normalizePageSize,
+  offsetForPage,
+  pageForOffset,
+  pageNumbers as pageNumberList,
+} from '@/lib/paging'
 
 const props = defineProps<{ sessionId: string }>()
 
@@ -59,7 +67,21 @@ const STATUS_LABELS: Record<string, string> = {
   invalid: '已失效',
 }
 
-const PAGE_SIZE = 25
+// 与旧控制台一致：默认每页 25 条，可选 1–100，选择保存在 localStorage('whaleMemoryPageSize')。
+const PAGE_SIZE_STORAGE = 'whaleMemoryPageSize'
+function readPageSize(): number {
+  try {
+    const saved = Number(window.localStorage.getItem(PAGE_SIZE_STORAGE))
+    return normalizePageSize(saved)
+  } catch {
+    // 隐私模式或存储不可用时用默认值。
+    return DEFAULT_PAGE_SIZE
+  }
+}
+const pageSize = ref(readPageSize())
+const pageSizeDraft = ref(String(pageSize.value))
+const pageDraft = ref('1')
+const pageError = ref('')
 const data = ref<KnowledgeResponse | null>(null)
 const loading = ref(false)
 const error = ref('')
@@ -101,7 +123,10 @@ const total = computed(() => {
   return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : offset.value + items.value.length
 })
 const pageFrom = computed(() => (total.value ? offset.value + 1 : 0))
-const pageTo = computed(() => Math.min(offset.value + PAGE_SIZE, total.value))
+const pageTo = computed(() => Math.min(offset.value + pageSize.value, total.value))
+const pageCount = computed(() => (total.value ? Math.ceil(total.value / pageSize.value) : 0))
+const currentPage = computed(() => (total.value ? pageForOffset(offset.value, pageSize.value) : 0))
+const pageNumbers = computed<number[]>(() => pageNumberList(currentPage.value, pageCount.value))
 
 function formatTime(value: unknown) {
   if (typeof value !== 'string' || !value) return '—'
@@ -137,7 +162,7 @@ async function load() {
       query: query.value,
       archived: String(includeArchived.value),
       offset: String(offset.value),
-      limit: String(PAGE_SIZE),
+      limit: String(pageSize.value),
     })
     const res = await api<KnowledgeResponse>('/api/memory/knowledge?' + params.toString())
     if (seq !== requestSeq) return
@@ -171,9 +196,44 @@ function toggleArchived(next: boolean) {
 }
 
 function goPage(delta: number) {
-  const next = Math.max(0, offset.value + delta * PAGE_SIZE)
-  if (next === offset.value || next >= total.value) return
-  offset.value = next
+  goToPage(currentPage.value + delta)
+}
+
+function goToPage(page: number) {
+  const pages = pageCount.value
+  if (!pages || page < 1 || page > pages || page === currentPage.value) return
+  offset.value = offsetForPage(page, pageSize.value)
+  pageDraft.value = String(page)
+  load()
+}
+
+function submitJumpPage() {
+  pageError.value = ''
+  const pages = pageCount.value
+  const target = Number(pageDraft.value)
+  if (!pages || !Number.isInteger(target) || target < 1 || target > pages) {
+    pageError.value = '请输入 1 到 ' + (pages || 1) + ' 之间的整数页码'
+    return
+  }
+  goToPage(target)
+}
+
+function applyPageSize() {
+  pageError.value = ''
+  const next = Number(pageSizeDraft.value)
+  if (!isValidPageSize(next)) {
+    pageError.value = '每页条数请输入 1 到 100 之间的整数'
+    return
+  }
+  if (next === pageSize.value) return
+  pageSize.value = next
+  offset.value = 0
+  pageDraft.value = '1'
+  try {
+    window.localStorage.setItem(PAGE_SIZE_STORAGE, String(next))
+  } catch {
+    // 存储失败不影响本次分页。
+  }
   load()
 }
 
@@ -404,12 +464,58 @@ async function saveSettings() {
             上次聊天自动检索：查询「{{ data.trace.query || '无' }}」· 选中 {{ data.trace.selected?.length || 0 }} 条 · 估算 {{ Number(data.trace.estimated_tokens || 0).toLocaleString('zh-CN') }} tokens
           </div>
         </CardContent>
-        <CardFooter v-if="total > 0" class="justify-between gap-2">
-          <span class="text-[11px] tabular-nums text-muted-foreground">第 {{ pageFrom }}–{{ pageTo }} 条，共 {{ total }} 条</span>
-          <div class="flex items-center gap-2">
-            <Button variant="outline" size="sm" :disabled="loading || offset <= 0" @click="goPage(-1)">上一页</Button>
-            <Button variant="outline" size="sm" :disabled="loading || offset + PAGE_SIZE >= total" @click="goPage(1)">下一页</Button>
+        <CardFooter v-if="total > 0" class="flex-col items-stretch gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-[11px] tabular-nums text-muted-foreground">第 {{ currentPage }} / {{ pageCount }} 页 · 第 {{ pageFrom }}–{{ pageTo }} 条，共 {{ total }} 条</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Button variant="outline" size="sm" :disabled="loading || offset <= 0" @click="goPage(-1)">上一页</Button>
+              <template v-for="(value, index) in pageNumbers" :key="value">
+                <span v-if="index && value - pageNumbers[index - 1] > 1" class="px-0.5 text-xs text-muted-foreground" aria-hidden="true">…</span>
+                <Button
+                  :variant="value === currentPage ? 'default' : 'outline'"
+                  size="sm"
+                  :aria-current="value === currentPage ? 'page' : undefined"
+                  :aria-label="'第 ' + value + ' 页'"
+                  :disabled="loading || value === currentPage"
+                  @click="goToPage(value)"
+                >{{ value }}</Button>
+              </template>
+              <Button variant="outline" size="sm" :disabled="loading || offset + pageSize >= total" @click="goPage(1)">下一页</Button>
+            </div>
           </div>
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <form class="flex items-center gap-1.5 text-xs" @submit.prevent="submitJumpPage">
+              <label for="mem-knowledge-page" class="text-muted-foreground">跳至</label>
+              <Input
+                id="mem-knowledge-page"
+                v-model="pageDraft"
+                type="number"
+                min="1"
+                :max="pageCount || 1"
+                step="1"
+                class="h-8 w-16 text-xs"
+                :disabled="loading || !pageCount"
+              />
+              <span class="text-muted-foreground">页</span>
+              <Button variant="outline" size="sm" type="submit" :disabled="loading || !pageCount">跳转</Button>
+            </form>
+            <form class="flex items-center gap-1.5 text-xs" @submit.prevent="applyPageSize">
+              <label for="mem-knowledge-size" class="text-muted-foreground">每页</label>
+              <Input
+                id="mem-knowledge-size"
+                v-model="pageSizeDraft"
+                type="number"
+                min="1"
+                max="100"
+                step="1"
+                class="h-8 w-16 text-xs"
+                :disabled="loading"
+              />
+              <span class="text-muted-foreground">条</span>
+              <Button variant="outline" size="sm" type="submit" :disabled="loading">应用</Button>
+            </form>
+          </div>
+          <p v-if="pageError" role="alert" class="text-xs text-destructive">{{ pageError }}</p>
         </CardFooter>
       </Card>
 

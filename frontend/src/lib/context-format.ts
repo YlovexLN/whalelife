@@ -204,9 +204,15 @@ export function formatOptionalTokens(value: unknown): string {
     : '未报告'
 }
 
+// 参考费用按货币符号显示：美元用 $，其余沿用 ¥（与旧控制台 context.js 一致）。
+export function formatReferenceAmount(value: number, currency: string): string {
+  const symbol = currency === 'USD' ? '$' : '¥'
+  if (value > 0 && value < 0.000001) return '<' + symbol + '0.000001'
+  return symbol + value.toLocaleString('zh-CN', { maximumFractionDigits: 6 })
+}
+
 export function formatCnyAmount(value: number): string {
-  if (value > 0 && value < 0.000001) return '<¥0.000001'
-  return '¥' + value.toLocaleString('zh-CN', { maximumFractionDigits: 6 })
+  return formatReferenceAmount(value, 'CNY')
 }
 
 export function formatContextPercent(value: number | null | undefined, limit: number | null | undefined): string | null {
@@ -248,24 +254,27 @@ export function formatRequestMetrics(usage?: ContextRequestUsage | null): Reques
       ? `${reported.amount} ${reported.currency}`
       : null
 
+  const referenceCurrency = cost?.currency === 'USD' ? 'USD' : 'CNY'
   let referenceAmount: string | null = null
-  if (cost?.currency === 'CNY' && cost.basis === 'reference') {
+  if ((cost?.currency === 'CNY' || cost?.currency === 'USD') && cost.basis === 'reference') {
     if (isValidMoney(cost.amount)) {
-      referenceAmount = formatCnyAmount(cost.amount)
+      referenceAmount = formatReferenceAmount(cost.amount, referenceCurrency)
     } else if (isValidMoney(cost.min) && isValidMoney(cost.max) && cost.max >= cost.min) {
-      referenceAmount = `${formatCnyAmount(cost.min)}–${formatCnyAmount(cost.max)}`
+      referenceAmount = `${formatReferenceAmount(cost.min, referenceCurrency)}–${formatReferenceAmount(cost.max, referenceCurrency)}`
     }
   }
+  // 只对分时段计价的连接显示时段；没有 period 时不伪造「高峰或节假日」。
+  const periodNote = cost?.period === 'off_peak' ? ' · 低峰时段' : cost?.period ? ' · 高峰或节假日' : ''
 
   const costDetail = reportedAmount
     ? `接口回传费用：${reportedAmount}。实际扣款以服务商账单为准。`
     : referenceAmount && cost
-      ? `参考费用：${referenceAmount}；参考价日期 ${cost.price_date} · ${cost.period === 'off_peak' ? '低峰时段' : '高峰或节假日'}。仅作参考，不等于账单。`
+      ? `参考费用：${referenceAmount}；参考价日期 ${cost.price_date}${periodNote}。仅作参考，不等于账单。`
       : '参考费用：价格未知，暂不估算费用。'
 
   const scopeNote = '以上缓存与费用仅对应最近一次模型请求，不含同轮其他工具调用或日记整理请求。'
   const cacheLabel = cachePercentText ? '缓存 ' + cachePercentText : '缓存未报告'
-  const costLabel = reportedAmount ? '本次回传 ' + reportedAmount : referenceAmount ? '估算 ' + referenceAmount : '价格未知'
+  const costLabel = reportedAmount ? '本次回传 ' + reportedAmount : referenceAmount ? '估算' + referenceAmount : '价格未知'
   return {
     cachePercentText,
     cacheLabel,

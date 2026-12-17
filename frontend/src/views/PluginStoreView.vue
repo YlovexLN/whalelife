@@ -19,6 +19,7 @@ import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import { api, post } from '@/lib/api'
 import { marketTarget } from '@/lib/router'
+import { communityPlanFor as communityPlanForEntry, removalBackupNotes } from '@/lib/store-plan'
 
 const emit = defineEmits<{ (event: 'refresh'): void }>()
 
@@ -395,17 +396,23 @@ const officialRows = computed<Row[]>(() => {
   return rows
 })
 
+// 社区目录条目与审核计划必须来自同一仓库：同 ID 异仓库的计划不能用于一键安装。
+// 判定逻辑在 lib/store-plan.ts，与旧控制台 plugin-store.js 的 localPlan 一致。
+function communityPlanFor(entry: CatalogEntry): Plan | null {
+  return communityPlanForEntry(entry, communityPlans.value)
+}
+
 const communityRows = computed<Row[]>(() => {
-  const byId = new Map(communityPlans.value.map((plan) => [plan.id, plan]))
   const used = new Set<string>()
   const rows: Row[] = []
   for (const entry of catalogCommunity.value) {
-    const plan = byId.get(entry.id) ?? null
+    const plan = communityPlanFor(entry)
     if (plan) used.add(plan.id)
     rows.push(makeRow('community', entry, plan))
   }
   for (const plan of communityPlans.value) {
     if (used.has(plan.id)) continue
+    // 目录里没有该条目：仍展示本机计划（可能已下架），但不允许把别的仓库计划挂到目录条目上。
     rows.push(makeRow('community', null, plan))
   }
   return rows
@@ -420,9 +427,12 @@ const installedRows = computed<Row[]>(() => {
   const managed = new Set<string>()
   for (const item of manageItems.value) {
     managed.add(item.id)
-    const plan = communityPlans.value.find((entry) => entry.id === item.id) ?? null
+    const catalogEntry = entryById(catalogCommunity.value, item.id)
+    const plan = catalogEntry
+      ? communityPlanFor(catalogEntry)
+      : (communityPlans.value.find((entry) => entry.id === item.id) ?? null)
     const entry: CatalogEntry = {
-      ...(entryById(catalogCommunity.value, item.id) ?? {}),
+      ...(catalogEntry ?? {}),
       id: item.id,
       name: text(item.name) || item.id,
     }
@@ -431,7 +441,10 @@ const installedRows = computed<Row[]>(() => {
   // 已装但管理列表未覆盖的社区计划（例如审核记录已撤回），仍然允许查看与卸载。
   for (const plan of communityPlans.value) {
     if (managed.has(plan.id) || plan.installed !== true) continue
-    rows.push(makeRow('community', entryById(catalogCommunity.value, plan.id), plan, text(plan.installedVersion)))
+    const catalogEntry = entryById(catalogCommunity.value, plan.id)
+    const matched = catalogEntry ? communityPlanFor(catalogEntry) : plan
+    if (!matched) continue
+    rows.push(makeRow('community', catalogEntry, matched, text(plan.installedVersion)))
   }
   return rows
 })
@@ -583,8 +596,7 @@ async function beginUninstall(row: Row) {
     const parts = stepParts(asSteps(plan.steps), [])
     const bundled = asNamed(plan.bundledPlugins)
     if (bundled.length) parts.push('随包卸载 ' + bundled.map((item) => item.name || item.id).join('、'))
-    const backup = plan.removalBackup
-    if (backup && Number.isFinite(backup.fileCount)) parts.push('先备份 ' + String(backup.fileCount) + ' 个程序文件')
+    for (const note of removalBackupNotes(plan.removalBackup)) parts.push(note)
     pending.value = {
       key: row.key,
       kind: 'uninstall',

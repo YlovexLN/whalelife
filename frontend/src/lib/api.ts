@@ -52,6 +52,6 @@ export async function api<T = unknown>(path: string, init: RequestInit = {}): Pr
   return data as T
 }
 
-export function post<T = unknown>(path: string, payload?: unknown): Promise<T> {
-  return api<T>(path, { method: 'POST', body: payload === undefined ? '' : JSON.stringify(payload) })
+export function post<T = unknown>(path: string, payload?: unknown, init: RequestInit = {}): Promise<T> {
+  return api<T>(path, { ...init, method: 'POST', body: payload === undefined ? '' : JSON.stringify(payload) })
 }

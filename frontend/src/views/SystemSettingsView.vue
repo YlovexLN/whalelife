@@ -251,6 +251,7 @@ const accessSaving = ref(false)
 const accessError = ref('')
 const accessNotice = ref('')
 const passwordChanged = ref(false)
+const removePasswordConfirm = ref(false)
 
 function accessInterfaceList(data: ConsoleAccessView | null) {
   return data && Array.isArray(data.interfaces) ? data.interfaces : []
@@ -335,6 +336,32 @@ async function saveAccess() {
     emit('refresh')
   } catch (caught: any) {
     accessError.value = conflictAwareError(caught, '保存控制台访问设置失败')
+  } finally {
+    accessSaving.value = false
+  }
+}
+
+// 独立移除访问密码：只提交 revision 与空密码，其余访问设置保持不变。
+async function removeAccessPassword() {
+  const current = access.value
+  if (!current || accessSaving.value) return
+  accessSaving.value = true
+  accessError.value = ''
+  accessNotice.value = ''
+  removePasswordConfirm.value = false
+  try {
+    const data = await post<ConsoleAccessView & { passwordChanged?: boolean }>('/api/console/access', {
+      revision: current.revision,
+      password: '',
+    })
+    const changed = data.passwordChanged === true
+    access.value = data
+    applyAccessDraft(data)
+    passwordChanged.value = changed
+    accessNotice.value = changed ? '' : '访问密码已移除。'
+    emit('refresh')
+  } catch (caught: any) {
+    accessError.value = conflictAwareError(caught, '移除访问密码失败')
   } finally {
     accessSaving.value = false
   }
@@ -1057,7 +1084,7 @@ onMounted(() => {
         <CardContent class="flex flex-col gap-3">
           <Alert v-if="accessError" tone="danger" role="alert" class="break-all">{{ accessError }}</Alert>
           <Alert v-if="passwordChanged" tone="warning" role="alert">
-            控制台访问设置已保存；密码已修改，所有已登录会话已注销，请重新登录。
+            控制台访问设置已保存；密码已修改或移除，所有已登录会话已注销，请重新登录。
           </Alert>
           <Alert v-if="accessNotice" tone="success">{{ accessNotice }}</Alert>
           <Alert v-if="access && access.warning" tone="warning" class="break-all">{{ access.warning }}</Alert>
@@ -1129,6 +1156,26 @@ onMounted(() => {
                 :disabled="accessSaving"
               />
             </Field>
+            <div v-if="access.hasPassword" class="flex flex-wrap items-center justify-between gap-2">
+              <p class="min-w-0 text-[11px] leading-normal text-muted-foreground">
+                移除密码后，{{ access.lanEnabled ? '能连到控制台地址的设备都可以' : '本机可以' }}免密码进入。
+              </p>
+              <Button
+                variant="ghost"
+                size="sm"
+                class="shrink-0 text-destructive hover:text-destructive"
+                :disabled="accessSaving"
+                @click="removePasswordConfirm = true"
+              >移除密码</Button>
+            </div>
+            <ConfirmBar
+              v-if="removePasswordConfirm"
+              :message="'确认移除控制台访问密码？移除后' + (access.lanEnabled ? '能连到控制台地址的设备都可以' : '本机可以') + '免密码进入，所有已登录会话会注销。'"
+              confirm-label="移除密码"
+              :busy="accessSaving"
+              @confirm="removeAccessPassword"
+              @cancel="removePasswordConfirm = false"
+            />
           </template>
           <p v-else-if="!accessLoading" class="text-xs text-muted-foreground">尚未读取到控制台访问设置。</p>
         </CardContent>

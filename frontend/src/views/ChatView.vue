@@ -3,7 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 <script setup vapor lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
@@ -11,6 +11,19 @@ import Icon from '@/components/ui/Icon.vue'
 import Select from '@/components/ui/Select.vue'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
+import {
+  clearPendingRound as clearPendingEntry,
+  landedExternalIds,
+  pendingLimitReached,
+  readDraft,
+  reconcileEchoes,
+  reconcilePending,
+  rememberPendingRound as rememberPendingEntry,
+  stashDraft as stashDraftEntry,
+  type Draft,
+  type PendingRound,
+  type PendingRounds,
+} from '@/lib/chat-drafts'
 import {
   describeContextMeter,
   type ContextStatus,
@@ -28,9 +41,13 @@ const MAX_IMAGES = 4
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024
 const MAX_TOTAL_BYTES = 16 * 1024 * 1024
 const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"]
+// 待确认附件：与旧控制台一致的 sessionStorage 持久化、单会话最多 5 轮、存储上限 4MiB。
+const PENDING_KEY = "whalelife.pending-attachments"
+const PENDING_LIMIT = 4 * 1024 * 1024
+const PENDING_PER_SESSION = 5
 
 interface SessionItem { id: string; name: string; updatedAt: string }
-interface HistoryRow { type?: string; role?: string; text?: string; ts?: string; id?: string }
+interface HistoryRow { type?: string; role?: string; text?: string; ts?: string; id?: string; external_message_id?: string }
 interface HistoryPage {
   items?: HistoryRow[]
   total?: number
@@ -39,7 +56,7 @@ interface HistoryPage {
   hasMore?: boolean
 }
 interface Attachment { id: string; name: string; mimeType: string; size: number; dataUrl: string; base64: string }
-interface ChatMessage { key: string; role: "user" | "assistant"; text: string; ts: string; reasoning?: string; images?: string[] }
+interface ChatMessage { key: string; role: "user" | "assistant"; text: string; ts: string; reasoning?: string; images?: string[]; nudge?: boolean; externalId?: string }
 interface ReasoningRound { number: number; text: string; visible: boolean }
 interface StreamState { sessionId: string; turn: string; text: string; rounds: ReasoningRound[]; clientMessageId: string }
 interface PendingSend { clientMessageId: string; text: string; sessionId: string; images: Attachment[] }
@@ -92,6 +109,162 @@ let fileInputEl: HTMLInputElement | null = null
 let resizeObserver: ResizeObserver | undefined
 // 本轮补充（append）在途记录：messageId -> 原文，回执失败时据此把原文放回输入框。
 const pendingAppends = new Map<string, string>()
+
+// ---- 按会话隔离的输入草稿 ----
+// 每个会话各自保存未发送的文字与图片草稿；切换会话不会把 A 的草稿带进 B 发出去。
+const drafts = new Map<string, Draft>()
+let draftSessionId = ""
+
+function stashDraft() {
+  if (!draftSessionId) return
+  stashDraftEntry(drafts, draftSessionId, { text: composer.value, attachments: attachments.value })
+}
+
+function loadDraft(id: string) {
+  const saved = readDraft(drafts, id)
+  composer.value = saved.text
+  attachments.value = saved.attachments
+  draftSessionId = id
+}
+
+watch(sessionId, (next) => {
+  if (!next || next === draftSessionId) return
+  stashDraft()
+  loadDraft(next)
+})
+
+// ---- 待确认附件（断线/未确认轮次） ----
+function readPendingRounds(): Record<string, PendingRound[]> {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+    const result: Record<string, PendingRound[]> = {}
+    for (const [sid, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue
+      const rounds: PendingRound[] = []
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue
+        const row = item as Record<string, unknown>
+        const images = Array.isArray(row.images) ? row.images.filter((img: any) => img && typeof img.dataUrl === "string" && typeof img.base64 === "string").map((img: any) => ({
+          id: typeof img.id === "string" ? img.id : uid(),
+          name: typeof img.name === "string" ? img.name : "图片",
+          mimeType: typeof img.mimeType === "string" ? img.mimeType : "image/png",
+          size: typeof img.size === "number" ? img.size : 0,
+          dataUrl: img.dataUrl,
+          base64: img.base64,
+        })) : []
+        rounds.push({
+          clientId: typeof row.clientId === "string" ? row.clientId : "",
+          text: typeof row.text === "string" ? row.text : "",
+          at: typeof row.at === "number" && Number.isFinite(row.at) ? row.at : Date.now(),
+          images,
+          ...(row.imagesDegraded === true ? { imagesDegraded: true } : {}),
+        })
+      }
+      if (rounds.length) result[sid] = rounds
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+const pendingRounds = ref<PendingRounds>(readPendingRounds())
+const pendingSaveFailed = ref(false)
+const currentPendingRounds = computed<PendingRound[]>(() => pendingRounds.value[sessionId.value] || [])
+
+function savePendingRounds(newest?: PendingRound) {
+  const entries = pendingRounds.value
+  const imageRounds = Object.values(entries).flat().reverse()
+    .filter((entry) => entry.images.length)
+    .sort((a, b) => b.at - a.at || Number(b === newest) - Number(a === newest))
+  const degraded = new Set<PendingRound>()
+  const encoder = new TextEncoder()
+  const serialize = () => JSON.stringify(Object.fromEntries(Object.entries(entries).map(
+    ([id, list]) => [id, list.map((entry) => {
+      if (degraded.has(entry)) return { ...entry, images: [], imagesDegraded: true }
+      if (!entry.images.length || !entry.imagesDegraded) return entry
+      const saved = { ...entry }
+      delete saved.imagesDegraded
+      return saved
+    })],
+  )))
+  pendingSaveFailed.value = false
+  let serialized = serialize()
+  while (encoder.encode(serialized).length > PENDING_LIMIT && imageRounds[degraded.size]) {
+    degraded.add(imageRounds[degraded.size])
+    serialized = serialize()
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (encoder.encode(serialized).length > PENDING_LIMIT) break
+    try {
+      window.sessionStorage.setItem(PENDING_KEY, serialized)
+      for (const entry of imageRounds) {
+        if (degraded.has(entry)) entry.imagesDegraded = true
+        else delete entry.imagesDegraded
+      }
+      return
+    } catch {
+      const next = imageRounds[degraded.size]
+      if (attempt === 0 && next) {
+        degraded.add(next)
+        serialized = serialize()
+      }
+    }
+  }
+  pendingSaveFailed.value = true
+}
+
+function rememberPendingRound(pending: PendingSend | null) {
+  if (!pending) return
+  const entry: PendingRound = {
+    clientId: pending.clientMessageId,
+    text: pending.text,
+    at: Date.now(),
+    images: pending.images.slice(),
+  }
+  if (pendingLimitReached(pendingRounds.value, pending.sessionId, PENDING_PER_SESSION, pending.clientMessageId)) {
+    turnError.value = "已有 " + PENDING_PER_SESSION + " 轮附件待确认，请先恢复或丢弃其中一轮再发送图片"
+    return
+  }
+  const next = rememberPendingEntry(pendingRounds.value, pending.sessionId, entry, PENDING_PER_SESSION)
+  if (next === pendingRounds.value) return
+  pendingRounds.value = next
+  savePendingRounds(entry)
+}
+
+function clearPendingRound(session: string, clientId?: string) {
+  const next = clearPendingEntry(pendingRounds.value, session, clientId)
+  if (next === pendingRounds.value) return
+  pendingRounds.value = next
+  savePendingRounds()
+}
+
+function restorePendingRound(entry: PendingRound) {
+  const room = Math.max(0, MAX_IMAGES - attachments.value.length)
+  const back = entry.images.slice(0, room)
+  const left = entry.images.slice(room)
+  if (back.length) attachments.value = attachments.value.concat(back)
+  if (left.length) {
+    const list = (pendingRounds.value[sessionId.value] || []).map((item) =>
+      item === entry ? { ...item, images: left } : item)
+    pendingRounds.value = { ...pendingRounds.value, [sessionId.value]: list }
+    savePendingRounds()
+    attachError.value = "一次最多发送 " + MAX_IMAGES + " 张图片，先恢复 " + back.length + " 张，还剩 " + left.length + " 张留在这里"
+    return
+  }
+  if (entry.text) {
+    if (!composer.value.trim()) composer.value = entry.text
+    else if (!composer.value.includes(entry.text)) composer.value = composer.value + "\n" + entry.text
+  }
+  clearPendingRound(sessionId.value, entry.clientId)
+}
+
+function discardPendingRound(entry: PendingRound) {
+  clearPendingRound(sessionId.value, entry.clientId)
+}
 
 const busy = computed(() => pendingSend.value !== null || stream.value !== null)
 const streamText = computed(() => stream.value?.text ?? "")
@@ -232,6 +405,9 @@ function rowsToMessages(items: unknown): ChatMessage[] {
       role: row.role === "user" ? "user" : "assistant",
       text,
       ts: typeof row.ts === "string" ? row.ts : "",
+      ...(typeof row.external_message_id === "string" && row.external_message_id
+        ? { externalId: row.external_message_id }
+        : {}),
     })
   }
   return list
@@ -243,6 +419,7 @@ function applyHistoryPage(page: HistoryPage, older: boolean) {
   const end = Number.isFinite(Number(page.end)) ? Number(page.end) : 0
   const total = Number.isFinite(Number(page.total)) ? Number(page.total) : rows.length
   const hasMore = page.hasMore === true
+  const landed = landedExternalIds(page.items)
   if (older) {
     const existing = new Set(messages.value.map((item) => item.key))
     const fresh = rows.filter((item) => !existing.has(item.key))
@@ -255,7 +432,17 @@ function applyHistoryPage(page: HistoryPage, older: boolean) {
     paging.value = { total, start, end: paging.value.end, hasMore }
     return
   }
-  messages.value = rows
+  // 历史已落库的待确认轮次清掉；未落库的继续保留在待确认区。
+  const sid = sessionId.value
+  if (sid) {
+    const next = reconcilePending(pendingRounds.value, sid, landed)
+    if (next !== pendingRounds.value) {
+      pendingRounds.value = next
+      savePendingRounds()
+    }
+  }
+  // 本轮补充的本地回显：历史里已有同 messageId 的行就用历史行，否则保留回显避免看不到。
+  messages.value = reconcileEchoes(rows, messages.value, landed)
   paging.value = { total, start, end, hasMore }
 }
 
@@ -465,7 +652,10 @@ function validateAttachments(list: Attachment[]): string {
 
 async function addFiles(files: File[]) {
   attachError.value = ""
+  // 读图是异步的：完成时若已切换会话，丢弃这次结果，避免图片挂到另一个会话的草稿上。
+  const targetSession = sessionId.value
   for (const file of files) {
+    if (sessionId.value !== targetSession) return
     if (appendMode.value) {
       attachError.value = "本轮进行中不能追加图片，请在本轮结束后再发送。"
       return
@@ -490,6 +680,7 @@ async function addFiles(files: File[]) {
     }
     try {
       const dataUrl = await readFileAsDataUrl(file)
+      if (disposed || sessionId.value !== targetSession) return
       const comma = dataUrl.indexOf(",")
       if (comma < 0) {
         attachError.value = "读取图片失败，请重试"
@@ -647,7 +838,7 @@ function handleReasoning(data: any) {
   scheduleStick()
 }
 
-// 本轮补充回执：accepted/duplicate 只提示；其余状态把原文放回输入框并给出原因。
+// 本轮补充回执：accepted/duplicate 只提示并保留回显；其余状态撤掉回显、把原文放回输入框。
 function handleAppendResult(data: any) {
   const messageId = typeof data.messageId === "string" ? data.messageId : ""
   const original = messageId ? pendingAppends.get(messageId) ?? "" : ""
@@ -671,9 +862,15 @@ function handleAppendResult(data: any) {
     message = typeof data.error === "string" && data.error ? data.error : "这笔补充没有送达，可以重发"
   }
   turnError.value = message
+  if (messageId) removeNudgeEcho(messageId)
   // 服务端在未受理时会把原文回传，优先用本地记录，回执 text 兜底。
   const restore = original || (typeof data.text === "string" ? data.text : "")
   restoreToComposer(restore)
+}
+
+function removeNudgeEcho(messageId: string) {
+  const key = "n_" + messageId
+  messages.value = messages.value.filter((item) => item.key !== key)
 }
 
 function restoreToComposer(text: string) {
@@ -712,10 +909,16 @@ function finishTurn(data: any) {
       })
     }
   }
+  // 本轮确认完成：按 clientMessageId 清掉同一次发送的待确认附件。
+  if (data && typeof data.clientMessageId === "string" && data.clientMessageId === pending.clientMessageId) {
+    clearPendingRound(pending.sessionId, pending.clientMessageId)
+  }
   clearTurn()
   scheduleStick()
   void refreshSessions()
   void loadContext()
+  // 有补充回显时，用服务端历史按 messageId 核对一次，避免重复或漏显示。
+  if (messages.value.some((item) => item.nudge)) void loadHistory()
 }
 
 function failTurn(data: any) {
@@ -725,6 +928,8 @@ function failTurn(data: any) {
     turnError.value = message
     return
   }
+  // 无论是否已落库，先把这一轮的图片与配文记成待确认；历史里出现后会自动清掉。
+  rememberPendingRound(pending)
   const current = stream.value
   if (data.entered === true) {
     // 服务端确认用户消息已入历史（可能已写入、工具可能已执行）：不能回退到输入框，也不能让用户顺手重发。
@@ -740,11 +945,10 @@ function failTurn(data: any) {
     }
     turnError.value = message + " 这条消息已经写入会话历史，不会退回输入框，请不要重复发送。"
   } else {
-    // 确认真没发出去：撤掉乐观上屏的气泡，把原文与附件放回输入区。
+    // 确认真没发出去：撤掉乐观上屏的气泡，把原文放回输入区；图片留在待确认区点「恢复」取回。
     messages.value = messages.value.filter((item) => item.key !== pending.clientMessageId)
     if (!composer.value.trim()) composer.value = pending.text
     else if (!composer.value.includes(pending.text)) composer.value = pending.text + "\n" + composer.value
-    restoreAttachments(pending.images)
     turnError.value = message + " 原文已放回输入框。"
   }
   clearTurn()
@@ -755,6 +959,8 @@ function failTurn(data: any) {
 function handleSocketClosed() {
   const pending = pendingSend.value
   if (!pending) return
+  // 断线时可能尚未落库：先把这一轮的图片与配文记成待确认，重连后可在待确认区恢复或丢弃。
+  rememberPendingRound(pending)
   const current = stream.value
   const thoughts = current ? reasoningText(current.rounds) : ""
   if (current && current.sessionId === sessionId.value && (current.text.trim() || thoughts)) {
@@ -978,7 +1184,6 @@ async function selectSession(nextId: string) {
   turnError.value = ""
   hint.value = ""
   attachError.value = ""
-  attachments.value = []
   pendingAppends.clear()
   try {
     // POST /api/session/current { id } 会校验会话存在且未删除，并把它设为服务端当前会话（core/memory.ts currentSession）。
@@ -1009,7 +1214,6 @@ async function createSession() {
   turnError.value = ""
   hint.value = ""
   attachError.value = ""
-  attachments.value = []
   pendingAppends.clear()
   try {
     // { create: true } 新建会话并设为当前会话（core/web.ts /api/session/current）。
@@ -1049,6 +1253,10 @@ function send() {
   const uploadError = validateAttachments(imgs)
   if (uploadError) {
     attachError.value = uploadError
+    return
+  }
+  if (imgs.length && (pendingRounds.value[sid]?.length || 0) >= PENDING_PER_SESSION) {
+    turnError.value = "已有 " + PENDING_PER_SESSION + " 轮附件待确认，请先恢复或丢弃其中一轮再发送图片"
     return
   }
   const images = imgs.map((att) => ({ mimeType: att.mimeType, data: att.base64 }))
@@ -1106,9 +1314,19 @@ function sendAppend() {
   }
   const messageId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
   pendingAppends.set(messageId, text)
+  // 本地回显这条补充：本轮结束后按 messageId 与历史核对，已落库用历史行，否则保留回显。
+  messages.value.push({
+    key: "n_" + messageId,
+    role: "user",
+    text,
+    ts: new Date().toISOString(),
+    nudge: true,
+    externalId: messageId,
+  })
   composer.value = ""
   turnError.value = ""
   hint.value = "正在补充本轮…"
+  scheduleStick()
   try {
     ws.send(JSON.stringify({ append: true, turn, text, messageId }))
   } catch (caught: any) {
@@ -1445,6 +1663,45 @@ onUnmounted(() => {
         <p v-if="turnError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ turnError }}</p>
         <p v-if="hint" role="status" class="mb-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground break-all">{{ hint }}</p>
         <p v-if="attachError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ attachError }}</p>
+
+        <!-- 待确认附件：断线或未确认轮次的图片与配文，可恢复或丢弃 -->
+        <div
+          v-if="currentPendingRounds.length"
+          class="mb-2 flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs leading-relaxed text-warning"
+          role="region"
+          aria-label="待确认附件"
+        >
+          <p v-if="pendingSaveFailed" role="alert">待确认附件未能保存，刷新前请处理。</p>
+          <div
+            v-for="entry in currentPendingRounds"
+            :key="entry.clientId || String(entry.at)"
+            class="flex flex-col gap-1.5"
+          >
+            <p>
+              {{
+                entry.images.length
+                  ? '上次那一轮的 ' + entry.images.length + ' 张图还没确认'
+                  : '上次那一轮还剩一段配文可恢复'
+              }}，点下面「恢复」或「丢弃」。
+            </p>
+            <p v-if="entry.imagesDegraded" class="text-[11px]">
+              {{ entry.images.length ? '这一轮的图只在当前页面有效，刷新后无法恢复' : '这一轮的图未能保存，刷新后无法恢复' }}
+            </p>
+            <div v-if="entry.images.length" class="flex flex-wrap gap-1.5">
+              <img
+                v-for="img in entry.images"
+                :key="img.id"
+                :src="img.dataUrl"
+                :alt="img.name || '待确认图片'"
+                class="size-12 rounded-md border border-border object-cover"
+              />
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button variant="outline" size="sm" @click="restorePendingRound(entry)">恢复</Button>
+              <Button variant="ghost" size="sm" @click="discardPendingRound(entry)">丢弃</Button>
+            </div>
+          </div>
+        </div>
 
         <div v-if="attachments.length" class="mb-2 flex flex-wrap gap-2">
           <div v-for="att in attachments" :key="att.id" class="relative size-16 overflow-hidden rounded-lg border border-border bg-muted">

@@ -1,0 +1,173 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+// 新控制台把可回归的判定抽到 frontend/src/lib 下的纯模块，这里直接验证同一份代码。
+const drafts = await import(new URL("../frontend/src/lib/chat-drafts.ts", import.meta.url).href);
+const paging = await import(new URL("../frontend/src/lib/paging.ts", import.meta.url).href);
+const storePlan = await import(new URL("../frontend/src/lib/store-plan.ts", import.meta.url).href);
+const contextFormat = await import(new URL("../frontend/src/lib/context-format.ts", import.meta.url).href);
+const templates = await import(new URL("../frontend/src/lib/provider-templates.ts", import.meta.url).href);
+
+const image = (id: string) => ({ id, name: id + ".png", mimeType: "image/png", size: 4, dataUrl: "data:image/png;base64,AA==", base64: "AA==" });
+
+test("聊天草稿按会话隔离，切换会话不会把 A 的文字和图片带进 B", () => {
+  const map = new Map();
+  drafts.stashDraft(map, "A", { text: "给 A 的草稿", attachments: [image("a1")] });
+  assert.deepEqual(map.get("A")?.text, "给 A 的草稿");
+  assert.equal(drafts.readDraft(map, "B").text, "");
+  assert.deepEqual(drafts.readDraft(map, "B").attachments, []);
+  const back = drafts.readDraft(map, "A");
+  assert.equal(back.text, "给 A 的草稿");
+  assert.equal(back.attachments.length, 1);
+  // 读出的数组是副本：继续编辑不会改到已存的草稿。
+  back.attachments.push(image("a2"));
+  assert.equal(drafts.readDraft(map, "A").attachments.length, 1);
+  // 草稿清空后删除，避免切回还留着旧内容。
+  drafts.stashDraft(map, "A", { text: "", attachments: [] });
+  assert.equal(map.has("A"), false);
+  assert.deepEqual(drafts.readDraft(map, "A"), { text: "", attachments: [] });
+});
+
+test("待确认轮次按 clientId 去重、限制上限，并在历史落库后自动清理", () => {
+  let state = {};
+  const entry = (clientId: string, text = "图") => ({ clientId, text, at: 1, images: [image(clientId)] });
+  state = drafts.rememberPendingRound(state, "A", entry("c1"), 5);
+  state = drafts.rememberPendingRound(state, "A", entry("c1", "改过的配文"), 5);
+  assert.equal(drafts.pendingFor(state, "A").length, 1, "同一轮重复回调只占一条");
+  assert.equal(drafts.pendingFor(state, "A")[0].text, "改过的配文");
+  for (const id of ["c2", "c3", "c4", "c5"]) state = drafts.rememberPendingRound(state, "A", entry(id), 5);
+  assert.equal(drafts.pendingFor(state, "A").length, 5);
+  assert.equal(drafts.pendingLimitReached(state, "A", 5), true);
+  assert.equal(drafts.pendingLimitReached(state, "A", 5, "c1"), false, "同一次发送的重试不受上限影响");
+  const overflow = drafts.rememberPendingRound(state, "A", entry("c6"), 5);
+  assert.equal(overflow, state, "超出上限不再写入");
+  // 历史里出现 c1、c3：对应轮次已落库，其余继续保留。
+  const landed = drafts.landedExternalIds([
+    { type: "message", external_message_id: "c1" },
+    { type: "message", external_message_id: "c3" },
+    { type: "message" },
+    null,
+  ]);
+  assert.deepEqual([...landed], ["c1", "c3"]);
+  state = drafts.reconcilePending(state, "A", landed);
+  assert.deepEqual(drafts.pendingFor(state, "A").map((item: any) => item.clientId), ["c2", "c4", "c5"]);
+  const cleared = drafts.clearPendingRound(state, "A", "c2");
+  assert.deepEqual(drafts.pendingFor(cleared, "A").map((item: any) => item.clientId), ["c4", "c5"]);
+  assert.equal(drafts.clearPendingRound(cleared, "A")["A"], undefined, "丢弃整会话时不留下空数组");
+});
+
+test("本轮补充按 messageId 回显：已落库用历史行，未落库保留本地回显", () => {
+  const local = [
+    { key: "n_web_1", nudge: true, externalId: "web_1", text: "已落库的补充" },
+    { key: "n_web_2", nudge: true, externalId: "web_2", text: "未落库的补充" },
+    { key: "m1", text: "历史消息" },
+  ];
+  const rows = [
+    { key: "m1", text: "历史消息" },
+    { key: "reply", text: "回复" },
+  ];
+  const merged = drafts.reconcileEchoes(rows, local, new Set(["web_1"]));
+  assert.deepEqual(merged.map((item: any) => item.key), ["m1", "reply", "n_web_2"]);
+  const none = drafts.reconcileEchoes(rows, local, new Set(["web_1", "web_2"]));
+  assert.deepEqual(none.map((item: any) => item.key), ["m1", "reply"], "都落库后不再重复显示");
+});
+
+test("社区安装计划必须与目录条目同仓库并带版本与计划键", () => {
+  const entry = { id: "paper", repository: "https://github.com/example/paper" };
+  const plan = { id: "paper", repository: entry.repository, action: "install", version: "1.2.0", planKey: "key" };
+  assert.deepEqual(storePlan.communityPlanFor(entry, [plan]), plan);
+  // 同 ID 异仓库：不能把别的仓库的计划挂到本条目上。
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, repository: "https://github.com/other/paper" }]), null);
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, repository: "" }]), null);
+  assert.equal(storePlan.communityPlanFor({ id: "paper" }, [plan]), null, "目录缺少仓库信息时无法证明一致");
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, version: "" }]), null);
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, planKey: "" }]), null);
+  assert.equal(storePlan.communityPlanFor(entry, [{ ...plan, id: "other" }]), null);
+  // 已安装 / 被阻止的计划不需要版本与计划键，但仍要同仓库。
+  const installed = { ...plan, action: "installed", version: null, planKey: "" };
+  assert.deepEqual(storePlan.communityPlanFor(entry, [installed]), installed);
+});
+
+test("卸载预览列出备份文件数、备份目录与额外添加的子插件", () => {
+  const notes = storePlan.removalBackupNotes({
+    directory: ".artifacts/plugin-uninstall-backups/x",
+    fileCount: 12,
+    extraPlugins: [{ id: "studio/extra", name: "额外工坊" }, { id: "studio/anonymous" }],
+  });
+  assert.equal(notes.length, 2);
+  assert.match(notes[0], /先备份 12 个程序文件/);
+  assert.match(notes[0], /备份目录 \.artifacts\/plugin-uninstall-backups\/x/);
+  assert.match(notes[1], /额外添加的子插件也会备份并卸载：额外工坊、studio\/anonymous/);
+  assert.deepEqual(storePlan.removalBackupNotes(null), []);
+  assert.deepEqual(storePlan.removalBackupNotes({ fileCount: null }), []);
+  assert.deepEqual(storePlan.removalBackupNotes({ fileCount: 1, extraPlugins: [] }).length, 1);
+});
+
+test("记忆检索分页：页码省略、偏移换算与每页条数边界", () => {
+  assert.deepEqual(paging.pageNumbers(1, 5), [1, 2, 3, 4, 5]);
+  assert.deepEqual(paging.pageNumbers(5, 20), [1, 4, 5, 6, 20]);
+  assert.deepEqual(paging.pageNumbers(1, 20), [1, 2, 20]);
+  assert.deepEqual(paging.pageNumbers(20, 20), [1, 19, 20]);
+  assert.deepEqual(paging.pageNumbers(1, 0), []);
+  assert.equal(paging.pageForOffset(0, 25), 1);
+  assert.equal(paging.pageForOffset(50, 25), 3);
+  assert.equal(paging.offsetForPage(3, 25), 50);
+  assert.equal(paging.offsetForPage(0, 25), 0);
+  for (const bad of [0, -1, 101, 1.5, NaN, "25", null, undefined])
+    assert.equal(paging.normalizePageSize(bad), paging.DEFAULT_PAGE_SIZE, String(bad));
+  assert.equal(paging.normalizePageSize(100), 100);
+  assert.equal(paging.normalizePageSize(1), 1);
+  assert.equal(paging.isValidPageSize(50), true);
+});
+
+test("内置服务模板覆盖旧控制台入口，并带上 #87 的 Claude 原生接口说明", () => {
+  const ids = templates.PROVIDER_TEMPLATES.map((item: any) => item.id);
+  for (const id of ["dashscope", "bailian-chat", "zhipu", "openai", "gemini", "claude", "local", "custom", "plugin"])
+    assert.ok(ids.includes(id), id);
+  const dashscope = templates.templateById("dashscope");
+  assert.equal(dashscope.protocol, "dashscope");
+  assert.deepEqual(dashscope.types, ["embedding"]);
+  const claude = templates.templateById("claude");
+  assert.equal(claude.baseUrl, "https://api.anthropic.com/v1");
+  assert.match(claude.note, /原生 Messages 接口并开启提示缓存/);
+  assert.doesNotMatch(claude.note, /兼容接口不支持提示缓存/);
+  const plugin = templates.templateById("plugin");
+  assert.equal(plugin.protocol, "custom");
+  assert.equal(templates.templateById("missing"), null);
+  // 每个模板的第一个类型都必须是合法模型类型，模板新建草稿会用它。
+  const validTypes = ["chat", "embedding", "rerank", "image", "stt", "tts", "custom"];
+  for (const template of templates.PROVIDER_TEMPLATES)
+    assert.ok(validTypes.includes(template.types[0]), template.id);
+});
+
+test("美元参考费用显示 $ 且不伪造分时段，人民币仍显示低峰时段", () => {
+  const base = () => ({
+    id: "s1",
+    name: "会话",
+    model: { name: "claude-synthetic", context_window: 10000 },
+    context_estimate: { input_tokens: 3000, reserved_output_tokens: 1000, total_tokens: 4000, percent: 40, source: "estimate" },
+    usage: {
+      input_tokens: 2000, output_tokens: 100, used_tokens: 2100, measured_at: "2026-12-14T00:00:00Z",
+      cache: { hit_tokens: 1500, miss_tokens: 500, hit_percent: 75 },
+      cost: { currency: "USD", amount: 0.0185022, min: 0.0185022, max: 0.0185022, price_date: "2026-12-14", basis: "reference" },
+    },
+  });
+  const usd = contextFormat.describeContextMeter(base());
+  assert.ok(usd.metrics.costLabel.endsWith("估算$0.018502"), usd.metrics.costLabel);
+  assert.match(usd.metrics.costDetail, /参考费用：\$0\.018502；参考价日期 2026-12-14。/);
+  assert.doesNotMatch(usd.metrics.costDetail, /低峰时段|高峰|undefined/);
+  const cny = contextFormat.describeContextMeter({
+    ...base(),
+    usage: { ...base().usage, cost: { currency: "CNY", amount: 0.5, min: 0.5, max: 0.5, price_date: "2026-12-14", period: "off_peak", basis: "reference" } },
+  });
+  assert.match(cny.metrics.costDetail, /参考费用：¥0\.5；参考价日期 2026-12-14 · 低峰时段/);
+  const peak = contextFormat.describeContextMeter({
+    ...base(),
+    usage: { ...base().usage, cost: { currency: "CNY", amount: 0.5, min: 0.5, max: 0.5, price_date: "2026-12-14", period: "standard", basis: "reference" } },
+  });
+  assert.match(peak.metrics.costDetail, /高峰或节假日/);
+});

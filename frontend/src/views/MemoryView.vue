@@ -354,17 +354,21 @@ async function loadContext() {
   const id = activeSessionId.value
   if (!id) {
     sessionContext.value = null
+    contextLoading.value = false
     return
   }
   const seq = ++contextSeq
+  // 切换档案后先清掉旧档案的上下文，避免把 A 的表单保存到 B。
+  sessionContext.value = null
   contextLoading.value = true
   contextError.value = ''
   try {
     const data = await api<ContextStatus>('/api/session/context?id=' + encodeURIComponent(id))
-    if (seq !== contextSeq) return
+    if (seq !== contextSeq || activeSessionId.value !== id) return
+    if (data && typeof data.id === 'string' && data.id !== id) return
     sessionContext.value = data
   } catch (caught: any) {
-    if (seq !== contextSeq) return
+    if (seq !== contextSeq || activeSessionId.value !== id) return
     sessionContext.value = null
     contextError.value = String(caught?.message ?? '无法读取上下文状态')
   } finally {
@@ -373,6 +377,7 @@ async function loadContext() {
 }
 
 function onContextUpdated(value: ContextStatus) {
+  if (!value || value.id !== activeSessionId.value) return
   sessionContext.value = value
   loadCatalog()
 }
@@ -423,6 +428,8 @@ function selectSession(id: string) {
   actionError.value = ""
   actionNotice.value = ""
   notice.value = ""
+  sessionContext.value = null
+  contextError.value = ""
   loadDetail()
   loadContext()
 }
