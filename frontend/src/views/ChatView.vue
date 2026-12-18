@@ -15,12 +15,14 @@ import { api, post } from '@/lib/api'
 import {
   clearPendingRound as clearPendingEntry,
   landedExternalIds,
+  landedWebNudgeIds,
   markSendingNudgesUnknown,
   mergePendingRounds,
   NUDGE_STORAGE_KEY,
   parsePendingNudges,
   parsePendingRounds,
   pendingLimitReached,
+  persistPendingRounds,
   PENDING_LEGACY_NEW_KEY,
   PENDING_SHARED_KEY,
   readDraft,
@@ -29,8 +31,8 @@ import {
   reconcilePendingNudges,
   recordPendingNudge,
   rememberPendingRound as rememberPendingEntry,
-  serializePendingRounds,
   sessionDrafts,
+  sessionPendingMemory,
   stashDraft as stashDraftEntry,
   visiblePendingNudges,
   type Draft,
@@ -192,7 +194,7 @@ watch(sessionId, (next) => {
 // ---- 待确认附件（断线/未确认轮次） ----
 // 与旧控制台共用 sessionStorage('pending-attachments') 的旧格式：
 // { [session]: [{ clientId, text, at, images: [{ dataUrl, mimeType, ... }], imagesDegraded? }] }
-// 新版只附上可选字段，图片只存 dataUrl，不再同时存 base64。
+// 进程内共享内存表：切到其他菜单再回对话页，尚未写入或已降级的原图仍保留在内存里。
 function readSharedPendingRounds(): PendingRounds {
   try {
     return parsePendingRounds(window.sessionStorage.getItem(PENDING_SHARED_KEY))
@@ -201,8 +203,15 @@ function readSharedPendingRounds(): PendingRounds {
   }
 }
 
-// 上一版新控制台专用 key 的记录：合并进共用记录，完整写成功后才删除；写失败就原样保留。
+// 上一版新控制台专用 key 是否存在：完整写成功后才删除；写失败就原样保留。
 let legacyNewPendingKeyPresent = false
+function detectLegacyNewPendingKey(): boolean {
+  try {
+    return window.sessionStorage.getItem(PENDING_LEGACY_NEW_KEY) !== null
+  } catch {
+    return false
+  }
+}
 
 function readLegacyNewPendingRounds(): PendingRounds {
   try {
@@ -215,46 +224,45 @@ function readLegacyNewPendingRounds(): PendingRounds {
   }
 }
 
-const sharedPendingRounds = readSharedPendingRounds()
-const legacyNewPendingRounds = readLegacyNewPendingRounds()
-const pendingRounds = ref<PendingRounds>(mergePendingRounds(sharedPendingRounds, legacyNewPendingRounds))
-const pendingSaveFailed = ref(false)
+const firstPendingMount = !sessionPendingMemory.loaded
+const legacyNewPendingRounds = firstPendingMount ? readLegacyNewPendingRounds() : {}
+if (firstPendingMount) {
+  const sharedPendingRounds = readSharedPendingRounds()
+  sessionPendingMemory.state = mergePendingRounds(sharedPendingRounds, legacyNewPendingRounds)
+  sessionPendingMemory.loaded = true
+} else {
+  legacyNewPendingKeyPresent = detectLegacyNewPendingKey()
+}
+const pendingRounds = ref<PendingRounds>(sessionPendingMemory.state)
+const pendingSaveFailed = ref(sessionPendingMemory.saveFailed)
+const pendingDiscardError = ref("")
 const currentPendingRounds = computed<PendingRound[]>(() => pendingRounds.value[sessionId.value] || [])
 
-// 完整写入共用 key；写失败或超限时不降级覆盖原记录，只提示用户本页处理。
-function savePendingRounds(): boolean {
-  const entries = pendingRounds.value
-  try {
-    const hasEntries = Object.values(entries).some((list) => list.length)
-    if (!hasEntries) {
-      window.sessionStorage.removeItem(PENDING_SHARED_KEY)
-      pendingSaveFailed.value = false
-      if (legacyNewPendingKeyPresent) {
-        window.sessionStorage.removeItem(PENDING_LEGACY_NEW_KEY)
-        legacyNewPendingKeyPresent = false
-      }
-      return true
-    }
-    const serialized = serializePendingRounds(entries)
-    if (new TextEncoder().encode(serialized).length > PENDING_LIMIT) {
-      pendingSaveFailed.value = true
-      return false
-    }
-    window.sessionStorage.setItem(PENDING_SHARED_KEY, serialized)
-    pendingSaveFailed.value = false
-    if (legacyNewPendingKeyPresent) {
-      window.sessionStorage.removeItem(PENDING_LEGACY_NEW_KEY)
-      legacyNewPendingKeyPresent = false
-    }
-    return true
-  } catch {
-    pendingSaveFailed.value = true
-    return false
-  }
+function setPendingRounds(next: PendingRounds) {
+  pendingRounds.value = next
+  sessionPendingMemory.state = next
+}
+
+function setPendingSaveFailed(failed: boolean) {
+  pendingSaveFailed.value = failed
+  sessionPendingMemory.saveFailed = failed
+}
+
+// 写入共用 key：保护已存好的旧图记录；空间只够文字时仅降级未落盘的新轮次（存配文 + imagesDegraded），
+// 内存仍保原图供当前标签页跨菜单恢复；全部写入都失败时保留原存储并提示。
+function savePendingRounds(newest?: PendingRound): boolean {
+  const outcome = persistPendingRounds(pendingRounds.value, window.sessionStorage, PENDING_LIMIT, {
+    newest,
+    hadLegacyKey: legacyNewPendingKeyPresent,
+  })
+  setPendingSaveFailed(!outcome.ok)
+  if (outcome.legacyRemoved) legacyNewPendingKeyPresent = false
+  if (outcome.ok) pendingDiscardError.value = ""
+  return outcome.ok
 }
 
 // 启动时把上一版专用 key 的记录并入共用 key；只有完整写入成功才删旧 key，避免丢图。
-if (legacyNewPendingKeyPresent && Object.values(legacyNewPendingRounds).some((list) => list.length)) {
+if (firstPendingMount && legacyNewPendingKeyPresent && Object.values(legacyNewPendingRounds).some((list) => list.length)) {
   savePendingRounds()
 }
 
@@ -272,14 +280,14 @@ function rememberPendingRound(pending: PendingSend | null) {
   }
   const next = rememberPendingEntry(pendingRounds.value, pending.sessionId, entry, PENDING_PER_SESSION)
   if (next === pendingRounds.value) return
-  pendingRounds.value = next
-  savePendingRounds()
+  setPendingRounds(next)
+  savePendingRounds(entry)
 }
 
 function clearPendingRound(session: string, clientId?: string) {
   const next = clearPendingEntry(pendingRounds.value, session, clientId)
   if (next === pendingRounds.value) return
-  pendingRounds.value = next
+  setPendingRounds(next)
   savePendingRounds()
 }
 
@@ -291,7 +299,7 @@ function restorePendingRound(entry: PendingRound) {
   if (left.length) {
     const list = (pendingRounds.value[sessionId.value] || []).map((item) =>
       item === entry ? { ...item, images: left } : item)
-    pendingRounds.value = { ...pendingRounds.value, [sessionId.value]: list }
+    setPendingRounds({ ...pendingRounds.value, [sessionId.value]: list })
     savePendingRounds()
     attachError.value = "一次最多发送 " + MAX_IMAGES + " 张图片，先恢复 " + back.length + " 张，还剩 " + left.length + " 张留在这里"
     return
@@ -303,21 +311,36 @@ function restorePendingRound(entry: PendingRound) {
   removePendingEntry(entry)
 }
 
+function stateWithoutPendingEntry(state: PendingRounds, sid: string, entry: PendingRound): PendingRounds {
+  if (entry.clientId) {
+    return clearPendingEntry(state, sid, entry.clientId)
+  }
+  const list = (state[sid] || []).filter((item) => item !== entry)
+  const next = { ...state }
+  if (list.length) next[sid] = list
+  else delete next[sid]
+  return next
+}
+
 function discardPendingRound(entry: PendingRound) {
-  removePendingEntry(entry)
+  const previous = pendingRounds.value
+  const next = stateWithoutPendingEntry(previous, sessionId.value, entry)
+  if (next === previous) return
+  setPendingRounds(next)
+  if (!savePendingRounds()) {
+    // 丢弃未能落盘时保留该条并提示，避免用户以为已删而刷新后再次出现。
+    setPendingRounds(previous)
+    pendingDiscardError.value = "丢弃未保存：浏览器会话存储已满，这条待确认记录仍然保留，请清理空间后重试。"
+    return
+  }
+  pendingDiscardError.value = ""
 }
 
 // 旧版迁移来的条目可能没有 clientId：按对象本身移除，避免把同会话其它待确认轮次一起清掉。
 function removePendingEntry(entry: PendingRound) {
-  if (entry.clientId) {
-    clearPendingRound(sessionId.value, entry.clientId)
-    return
-  }
-  const list = (pendingRounds.value[sessionId.value] || []).filter((item) => item !== entry)
-  const next = { ...pendingRounds.value }
-  if (list.length) next[sessionId.value] = list
-  else delete next[sessionId.value]
-  pendingRounds.value = next
+  const next = stateWithoutPendingEntry(pendingRounds.value, sessionId.value, entry)
+  if (next === pendingRounds.value) return
+  setPendingRounds(next)
   savePendingRounds()
 }
 
@@ -478,6 +501,18 @@ function applyHistoryPage(page: HistoryPage, older: boolean) {
   const total = Number.isFinite(Number(page.total)) ? Number(page.total) : rows.length
   const hasMore = page.hasMore === true
   const landed = landedExternalIds(page.items)
+  const landedNudges = landedWebNudgeIds(page.items)
+  // 无论首页还是向前翻页，都按本会话历史核销已落库的待确认轮次与待确认补充。
+  // 补充消息只认本会话的网页用户行，避免 QQ/助手消息的 ID 碰撞误清待确认提示。
+  const sid = sessionId.value
+  if (sid) {
+    const next = reconcilePending(pendingRounds.value, sid, landed)
+    if (next !== pendingRounds.value) {
+      setPendingRounds(next)
+      savePendingRounds()
+    }
+    updatePendingNudges(reconcilePendingNudges(pendingNudges.value, sid, landedNudges))
+  }
   if (older) {
     const existing = new Set(messages.value.map((item) => item.key))
     const fresh = rows.filter((item) => !existing.has(item.key))
@@ -490,18 +525,8 @@ function applyHistoryPage(page: HistoryPage, older: boolean) {
     paging.value = { total, start, end: paging.value.end, hasMore }
     return
   }
-  // 历史已落库的待确认轮次与待确认补充清掉；未落库的继续保留。
-  const sid = sessionId.value
-  if (sid) {
-    const next = reconcilePending(pendingRounds.value, sid, landed)
-    if (next !== pendingRounds.value) {
-      pendingRounds.value = next
-      savePendingRounds()
-    }
-    updatePendingNudges(reconcilePendingNudges(pendingNudges.value, sid, landed))
-  }
-  // 本轮补充的本地回显：历史里已有同 messageId 的行就用历史行，否则保留回显避免看不到。
-  messages.value = reconcileEchoes(rows, messages.value, landed)
+  // 本轮补充的本地回显：历史里已有同 messageId 的网页用户行就用历史行，否则保留回显避免看不到。
+  messages.value = reconcileEchoes(rows, messages.value, landedNudges)
   paging.value = { total, start, end, hasMore }
 }
 
@@ -1611,7 +1636,13 @@ onUnmounted(() => {
     cancelAnimationFrame(rafId)
     rafId = 0
   }
-  // 离开对话页时把当前草稿存进共享表，在途补充转为待确认（回到对话页与历史对账）。
+  // 离开对话页时保住尚未确认的图文发送与草稿，并将途中的补充转为待确认（回到对话页与历史对账）。
+  const pending = pendingSend.value
+  if (pending && pending.images.length) {
+    rememberPendingRound(pending)
+    pendingSend.value = null
+    stream.value = null
+  }
   stashDraft()
   attachments.value = []
   const marked = markSendingNudgesUnknown(pendingNudges.value)
@@ -1964,6 +1995,7 @@ onUnmounted(() => {
           aria-label="待确认附件"
         >
           <p v-if="pendingSaveFailed" role="alert">待确认附件未能保存，刷新前请处理。</p>
+          <p v-if="pendingDiscardError" role="alert">{{ pendingDiscardError }}</p>
           <div
             v-for="entry in currentPendingRounds"
             :key="entry.clientId || String(entry.at)"
@@ -1973,8 +2005,10 @@ onUnmounted(() => {
               {{
                 entry.images.length
                   ? '上次那一轮的 ' + entry.images.length + ' 张图还没确认'
-                  : '上次那一轮还剩一段配文可恢复'
-              }}，点下面「恢复」或「丢弃」。
+                  : entry.text
+                    ? '上次那一轮还剩一段配文可恢复'
+                    : '上次那一轮的附件没确认，去历史里看看'
+              }}{{ entry.images.length || entry.text ? '，点下面「恢复」或「丢弃」。' : '' }}
             </p>
             <p v-if="entry.imagesDegraded" class="text-[11px]">
               {{ entry.images.length ? '这一轮的图只在当前页面有效，刷新后无法恢复' : '这一轮的图未能保存，刷新后无法恢复' }}
@@ -1989,7 +2023,7 @@ onUnmounted(() => {
               />
             </div>
             <div class="flex flex-wrap items-center gap-2">
-              <Button variant="outline" size="sm" @click="restorePendingRound(entry)">恢复</Button>
+              <Button v-if="entry.images.length || entry.text" variant="outline" size="sm" @click="restorePendingRound(entry)">恢复</Button>
               <Button variant="ghost" size="sm" @click="discardPendingRound(entry)">丢弃</Button>
             </div>
           </div>

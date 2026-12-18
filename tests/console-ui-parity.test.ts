@@ -286,3 +286,96 @@ test("首次会话迁移只接受合法的 whaleSession，无效值不交给主�
   assert.equal(sessionInit.readLegacySessionId(null), "");
 });
 
+test("待确认附件暂存：超限或空间只够文字时只降级未落盘新轮次，已存旧图不受损", () => {
+  const createStorage = (maxChars = Infinity) => {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        let total = value.length;
+        for (const [k, v] of map.entries()) if (k !== key) total += v.length;
+        if (total > maxChars) throw new Error("QuotaExceededError");
+        map.set(key, value);
+      },
+      removeItem: (key: string) => { map.delete(key); },
+    };
+  };
+
+  // 场景一：新一轮两张大图超 4MiB 限制，降级后写入配文 + imagesDegraded，内存仍保原图。
+  const s1 = createStorage();
+  const bigData = "data:image/png;base64," + "A".repeat(2200);
+  const bigRound = {
+    clientId: "web_big1",
+    text: "两张大图的配文",
+    at: 200,
+    images: [
+      { id: "b1", name: "1.png", mimeType: "image/png", size: 2000, dataUrl: bigData, base64: "A".repeat(2200) },
+      { id: "b2", name: "2.png", mimeType: "image/png", size: 2000, dataUrl: bigData, base64: "A".repeat(2200) },
+    ],
+  };
+  const r1 = drafts.persistPendingRounds({ A: [bigRound] }, s1, 4000, { newest: bigRound });
+  assert.equal(r1.ok, true);
+  assert.equal((bigRound as any).imagesDegraded, true);
+  assert.equal(bigRound.images.length, 2, "内存副本仍保留原图以便本页跨菜单恢复");
+  const stored1 = drafts.parsePendingRounds(s1.getItem(drafts.PENDING_SHARED_KEY));
+  assert.equal(stored1.A[0].text, "两张大图的配文");
+  assert.equal(stored1.A[0].images.length, 0);
+  assert.equal(stored1.A[0].imagesDegraded, true);
+
+  // 场景二：已存一轮小图，存储剩余空间只够文字；新轮次触发配额错后仅降级新轮次，旧图完整保留。
+  const smallRound = { clientId: "web_old1", text: "旧图", at: 100, images: [image("old1")] };
+  const baseSerialized = drafts.serializePendingRounds({ A: [smallRound] });
+  const s2 = createStorage(baseSerialized.length + 300);
+  s2.setItem(drafts.PENDING_SHARED_KEY, baseSerialized);
+  const nextRound = {
+    clientId: "web_new2",
+    text: "新配文",
+    at: 200,
+    images: [{ id: "n1", name: "n.png", mimeType: "image/png", size: 600, dataUrl: "data:image/png;base64," + "B".repeat(600), base64: "B".repeat(600) }],
+  };
+  const r2 = drafts.persistPendingRounds({ A: [smallRound, nextRound] }, s2, 4 * 1024 * 1024, { newest: nextRound });
+  assert.equal(r2.ok, true);
+  assert.equal((smallRound as any).imagesDegraded, undefined, "已存好的旧图不被降级");
+  assert.equal((nextRound as any).imagesDegraded, true);
+  assert.equal(nextRound.images.length, 1);
+  const stored2 = drafts.parsePendingRounds(s2.getItem(drafts.PENDING_SHARED_KEY));
+  assert.equal(stored2.A.length, 2);
+  assert.equal(stored2.A[0].images[0].dataUrl, smallRound.images[0].dataUrl);
+  assert.equal(stored2.A[1].images.length, 0);
+  assert.equal(stored2.A[1].text, "新配文");
+  assert.equal(stored2.A[1].imagesDegraded, true);
+
+  // 场景三：空间完全耗尽时写入失败，保留原记录与上一版专用 key 不动。
+  const s3 = createStorage(baseSerialized.length + 10);
+  s3.setItem(drafts.PENDING_SHARED_KEY, baseSerialized);
+  s3.map.set(drafts.PENDING_LEGACY_NEW_KEY, baseSerialized);
+  const r3 = drafts.persistPendingRounds({ A: [smallRound, nextRound] }, s3, 4 * 1024 * 1024, {
+    newest: nextRound,
+    hadLegacyKey: true,
+  });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.legacyRemoved, false);
+  assert.equal(s3.getItem(drafts.PENDING_SHARED_KEY), baseSerialized);
+  assert.equal(s3.getItem(drafts.PENDING_LEGACY_NEW_KEY), baseSerialized);
+});
+
+test("补充消息历史核销只认本会话的网页用户行，不误认 QQ 与助手消息", () => {
+  const id = "nudge_1234567890ab";
+  const valid = { type: "message", role: "user", text: "补充", origin: { channel: "web" }, external_message_id: id };
+  const wrongRole = { ...valid, role: "assistant" };
+  const wrongChannel = { ...valid, origin: { channel: "qq" } };
+  const conflictChannel = { ...valid, channel: "qq" };
+  const plainChannelWeb = { type: "message", role: "user", text: "补充", channel: "web", external_message_id: id };
+  const noChannel = { type: "message", role: "user", text: "补充", external_message_id: id };
+
+  assert.equal(drafts.landedWebNudgeIds([wrongRole, wrongChannel, conflictChannel, noChannel]).size, 0);
+  assert.deepEqual([...drafts.landedWebNudgeIds([wrongRole, wrongChannel, valid])], [id]);
+  assert.deepEqual([...drafts.landedWebNudgeIds([plainChannelWeb])], [id]);
+
+  // 待确认图文仍按用户行校验（不认助手行与其他渠道行）。
+  const webMsg = { type: "message", role: "user", origin: { channel: "web" }, external_message_id: "web_round1" };
+  const qqMsg = { type: "message", role: "user", origin: { channel: "qq" }, external_message_id: "web_round2" };
+  const botMsg = { type: "message", role: "assistant", origin: { channel: "web" }, external_message_id: "web_round3" };
+  assert.deepEqual([...drafts.landedExternalIds([webMsg, qqMsg, botMsg])], ["web_round1"]);
+});

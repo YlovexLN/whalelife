@@ -93,25 +93,163 @@ export function parsePendingRounds(raw: string | null | undefined): PendingRound
 }
 
 /** 按旧控制台也能读懂的结构序列化：图片只留 dataUrl，不重复存 base64。 */
-export function serializePendingRounds(state: PendingRounds): string {
+export function serializePendingRounds(state: PendingRounds, degraded: ReadonlySet<PendingRound> = new Set()): string {
   const stored: Record<string, unknown[]> = {}
   for (const [sid, list] of Object.entries(state)) {
     if (!list.length) continue
-    stored[sid] = list.map((entry) => ({
-      clientId: entry.clientId || null,
-      text: entry.text,
-      at: entry.at,
-      images: entry.images.map((img) => ({
-        id: img.id,
-        name: img.name,
-        mimeType: img.mimeType,
-        size: img.size,
-        dataUrl: img.dataUrl,
-      })),
-      ...(entry.imagesDegraded ? { imagesDegraded: true } : {}),
-    }))
+    stored[sid] = list.map((entry) => {
+      const dropImages = degraded.has(entry) || (entry.imagesDegraded === true && !entry.images.length)
+      if (dropImages) {
+        return {
+          clientId: entry.clientId || null,
+          text: entry.text,
+          at: entry.at,
+          images: [],
+          imagesDegraded: true,
+        }
+      }
+      return {
+        clientId: entry.clientId || null,
+        text: entry.text,
+        at: entry.at,
+        images: entry.images.map((img) => ({
+          id: img.id,
+          name: img.name,
+          mimeType: img.mimeType,
+          size: img.size,
+          dataUrl: img.dataUrl,
+        })),
+      }
+    })
   }
   return JSON.stringify(stored)
+}
+
+/** 进程内共享的待确认附件表：切到其他菜单再回对话页时，尚未写入或已降级的原图仍保留在内存里。 */
+export const sessionPendingMemory: {
+  loaded: boolean
+  state: PendingRounds
+  saveFailed: boolean
+} = {
+  loaded: false,
+  state: {},
+  saveFailed: false,
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
+}
+
+function entryMatchesPersisted(entry: PendingRound, storedList: PendingRound[]): boolean {
+  if (!storedList.length) return false
+  if (entry.clientId) return storedList.some((item) => item.clientId === entry.clientId && item.images.length > 0)
+  return storedList.some(
+    (item) =>
+      !item.clientId &&
+      item.images.length > 0 &&
+      item.text === entry.text &&
+      item.at === entry.at &&
+      item.images.length === entry.images.length &&
+      item.images.every((img, index) => img.dataUrl === entry.images[index]?.dataUrl),
+  )
+}
+
+/**
+ * 把待确认附件写入共用的 sessionStorage('pending-attachments')：
+ * - 保护已落盘的旧图记录，不被新一轮的超限/配额不足降级覆盖；
+ * - 空间不足以放下新图、但够文字时，只对未落盘的新轮次降级（存配文 + imagesDegraded），内存仍保原图；
+ * - 全部尝试仍失败时不动已有存储与上一版专用 key，返回 ok: false 交由界面提示或回滚。
+ */
+export function persistPendingRounds(
+  entries: PendingRounds,
+  storage: StorageLike,
+  limit: number,
+  options: { newest?: PendingRound; hadLegacyKey?: boolean } = {},
+): { ok: boolean; legacyRemoved: boolean } {
+  const hasEntries = Object.values(entries).some((list) => list.length > 0)
+  if (!hasEntries) {
+    try {
+      storage.removeItem(PENDING_SHARED_KEY)
+      let legacyRemoved = false
+      if (options.hadLegacyKey) {
+        storage.removeItem(PENDING_LEGACY_NEW_KEY)
+        legacyRemoved = true
+      }
+      return { ok: true, legacyRemoved }
+    } catch {
+      return { ok: false, legacyRemoved: false }
+    }
+  }
+
+  let existingShared: PendingRounds = {}
+  let existingLegacy: PendingRounds = {}
+  try {
+    existingShared = parsePendingRounds(storage.getItem(PENDING_SHARED_KEY))
+  } catch {
+    existingShared = {}
+  }
+  try {
+    existingLegacy = parsePendingRounds(storage.getItem(PENDING_LEGACY_NEW_KEY))
+  } catch {
+    existingLegacy = {}
+  }
+  const protectedPool = mergePendingRounds(existingShared, existingLegacy)
+
+  const imageRounds: PendingRound[] = []
+  const protectedRounds = new Set<PendingRound>()
+  for (const [sid, list] of Object.entries(entries)) {
+    const storedList = protectedPool[sid] ?? []
+    for (const entry of list) {
+      if (!entry.images.length) continue
+      imageRounds.push(entry)
+      if (entryMatchesPersisted(entry, storedList)) protectedRounds.add(entry)
+    }
+  }
+  // 新轮次优先降级，保住较早存好的记录（与 core/ui/app.js savePendingAttachments 一致）。
+  const candidates = imageRounds
+    .slice()
+    .reverse()
+    .filter((entry) => !protectedRounds.has(entry))
+    .sort((a, b) => b.at - a.at || Number(b === options.newest) - Number(a === options.newest))
+
+  const degraded = new Set<PendingRound>()
+  const encoder = new TextEncoder()
+  let serialized = serializePendingRounds(entries, degraded)
+  while (encoder.encode(serialized).length > limit && candidates[degraded.size]) {
+    degraded.add(candidates[degraded.size])
+    serialized = serializePendingRounds(entries, degraded)
+  }
+
+  let tried = 0
+  while (encoder.encode(serialized).length <= limit) {
+    try {
+      storage.setItem(PENDING_SHARED_KEY, serialized)
+      // 内存副本仍保留原图，仅在降级轮次上标出 imagesDegraded 提醒刷新后无法恢复原图。
+      for (const entry of imageRounds) {
+        if (degraded.has(entry)) entry.imagesDegraded = true
+        else delete entry.imagesDegraded
+      }
+      let legacyRemoved = false
+      if (options.hadLegacyKey) {
+        try {
+          storage.removeItem(PENDING_LEGACY_NEW_KEY)
+          legacyRemoved = true
+        } catch {
+          // 清理失败不影响已写入的共用 key。
+        }
+      }
+      return { ok: true, legacyRemoved }
+    } catch {
+      const next = candidates[degraded.size]
+      if (!next || tried > candidates.length) break
+      degraded.add(next)
+      tried += 1
+      serialized = serializePendingRounds(entries, degraded)
+    }
+  }
+  return { ok: false, legacyRemoved: false }
 }
 
 /** 合并两份待确认记录：同会话同 clientId 只留先者；无 ID 的旧记录按内容去重。 */
@@ -189,14 +327,58 @@ export function clearPendingRound(state: PendingRounds, session: string, clientI
   return copy
 }
 
-/** 历史里出现了这些 external_message_id：对应轮次已经落库，可以从待确认区移除。 */
+/** 历史里出现了这些用户行的 external_message_id：对应待确认图文轮次已落库，可以从待确认区移除。 */
 export function landedExternalIds(items: unknown): Set<string> {
   const landed = new Set<string>()
   if (!Array.isArray(items)) return landed
   for (const item of items) {
     if (!item || typeof item !== 'object') continue
-    const value = (item as { external_message_id?: unknown }).external_message_id
+    const row = item as {
+      type?: unknown
+      role?: unknown
+      channel?: unknown
+      origin?: { channel?: unknown } | null
+      external_message_id?: unknown
+    }
+    if (row.type !== undefined && row.type !== 'message') continue
+    if (row.role !== undefined && row.role !== 'user') continue
+    const originChannel = row.origin && typeof row.origin === 'object' ? row.origin.channel : undefined
+    const channel = row.channel
+    if (originChannel != null && channel != null && originChannel !== channel) continue
+    const resolvedChannel = originChannel ?? channel
+    if (resolvedChannel !== undefined && resolvedChannel !== 'web') continue
+    const value = row.external_message_id
     if (typeof value === 'string' && value) landed.add(value)
+  }
+  return landed
+}
+
+/**
+ * 历史中可确认「网页补充消息」已落库的 ID 集合：
+ * 只认 type === 'message'、role === 'user' 且有效渠道明确为 'web' 的行（对齐 core/ui/app.js isNudgeRow）。
+ * 若 origin.channel 与 channel 冲突、或来源是 QQ/助手行，绝不能用来核销网页补充。
+ */
+export function landedWebNudgeIds(items: unknown): Set<string> {
+  const landed = new Set<string>()
+  if (!Array.isArray(items)) return landed
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as {
+      type?: unknown
+      role?: unknown
+      channel?: unknown
+      origin?: { channel?: unknown } | null
+      external_message_id?: unknown
+    }
+    if (row.type !== 'message' || row.role !== 'user') continue
+    const originChannel = row.origin && typeof row.origin === 'object' ? row.origin.channel : undefined
+    const channel = row.channel
+    if (originChannel != null && channel != null && originChannel !== channel) continue
+    const resolvedChannel = originChannel ?? channel
+    if (resolvedChannel !== 'web') continue
+    if (typeof row.external_message_id === 'string' && NUDGE_ID_PATTERN.test(row.external_message_id)) {
+      landed.add(row.external_message_id)
+    }
   }
   return landed
 }
