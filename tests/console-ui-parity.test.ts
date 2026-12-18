@@ -196,3 +196,29 @@ test("美元参考费用显示 $ 且不伪造分时段，人民币仍显示低�
   });
   assert.match(peak.metrics.costDetail, /高峰或节假日/);
 });
+
+test("补充消息按会话持久化：断线/重载转待确认，历史落库后仅核销对应会话", () => {
+  let list: any[] = [];
+  list = drafts.recordPendingNudge(list, { session: "A", messageId: "nudge_1234567890ab", text: "给 A 的补充", status: "sending" });
+  list = drafts.recordPendingNudge(list, { session: "B", messageId: "nudge_abcdef123456", text: "给 B 的补充", status: "failed" });
+  // sending 在发送中不显示在待恢复区，仅 failed/unknown 展示。
+  assert.equal(drafts.visiblePendingNudges(list, "A").length, 0);
+  assert.equal(drafts.visiblePendingNudges(list, "B").length, 1);
+  // 断线后 sending 转 unknown，重载反序列化同样转为 unknown 并过滤非法条目。
+  const disconnected = drafts.markSendingNudgesUnknown(list);
+  assert.equal(drafts.visiblePendingNudges(disconnected, "A")[0].status, "unknown");
+  const reloaded = drafts.parsePendingNudges(JSON.stringify([
+    ...list,
+    { session: "A", messageId: "nudge_1234567890ab", text: "重复ID应去重", status: "failed" },
+    { session: "", messageId: "nudge_bad000000000", text: "无会话", status: "failed" },
+    { session: "A", messageId: "bad", text: "非法ID", status: "failed" },
+  ]));
+  assert.equal(reloaded.length, 2);
+  assert.equal(reloaded[0].status, "unknown");
+  assert.equal(reloaded[1].status, "failed");
+  // 在会话 B 拉到 A 的 messageId 不得误核销 A；只在会话 A 拉到时才核销。
+  const stillHasA = drafts.reconcilePendingNudges(reloaded, "B", new Set(["nudge_1234567890ab"]));
+  assert.equal(stillHasA.length, 2);
+  const reconciled = drafts.reconcilePendingNudges(stillHasA, "A", new Set(["nudge_1234567890ab"]));
+  assert.deepEqual(reconciled.map((item: any) => item.messageId), ["nudge_abcdef123456"]);
+});

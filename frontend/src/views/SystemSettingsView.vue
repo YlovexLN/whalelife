@@ -354,20 +354,51 @@ async function loadAccess() {
   }
 }
 
-// 启动设置与访问设置共用同一份配置版本：启动设置保存成功后，把访问表单的版本同步到最新，
-// 避免接着保存访问密码时仍带旧 revision 而被 409 拒绝。保留用户尚未提交的草稿内容。
-async function syncAccessRevision() {
-  try {
-    const fresh = await api<ConsoleAccessView>('/api/console/access')
-    if (!access.value) {
-      access.value = fresh
-      applyAccessDraft(fresh)
-      return
-    }
-    access.value = fresh
-  } catch {
-    // 同步失败不阻塞本次保存；下次保存仍会按当前版本提示冲突。
+// 访问设置、启动设置、网络设置与缓存诊断共享同一份配置文件 revision：
+// 任意一个分区写入成功后，静默刷新其他已加载分区的 revision（保留未提交草稿），避免连续跨区保存触发 409。
+async function syncSharedRevisions(source: 'access' | 'startup' | 'network' | 'cache') {
+  const tasks: Promise<unknown>[] = []
+  if (source !== 'access') {
+    tasks.push(
+      api<ConsoleAccessView>('/api/console/access')
+        .then((fresh) => {
+          if (!access.value) {
+            access.value = fresh
+            applyAccessDraft(fresh)
+          } else {
+            access.value = fresh
+          }
+        })
+        .catch(() => {}),
+    )
   }
+  if (source !== 'network') {
+    tasks.push(
+      api<NetworkView>('/api/network')
+        .then((fresh) => {
+          if (!network.value) {
+            network.value = fresh
+            applyNetworkDraft(fresh)
+          } else {
+            network.value = { ...network.value, revision: fresh.revision }
+          }
+        })
+        .catch(() => {}),
+    )
+  }
+  if (source !== 'cache' && selectedModel.value && !diagTesting.value && !diagApplying.value) {
+    const model = selectedModel.value
+    tasks.push(
+      api<CacheDiagnostics>('/api/cache-diagnostics?model=' + encodeURIComponent(model))
+        .then((fresh) => {
+          if (selectedModel.value === model && !diagTesting.value && !diagApplying.value) {
+            diag.value = fresh
+          }
+        })
+        .catch(() => {}),
+    )
+  }
+  if (tasks.length) await Promise.all(tasks)
 }
 
 async function saveAccess() {
@@ -390,6 +421,7 @@ async function saveAccess() {
     passwordChanged.value = changed
     accessNotice.value = changed ? '' : '控制台访问设置已保存。'
     emit('refresh')
+    if (!changed) void syncSharedRevisions('access')
   } catch (caught: any) {
     accessError.value = conflictAwareError(caught, '保存控制台访问设置失败')
   } finally {
@@ -416,6 +448,7 @@ async function removeAccessPassword() {
     passwordChanged.value = changed
     accessNotice.value = changed ? '' : '访问密码已移除。'
     emit('refresh')
+    if (!changed) void syncSharedRevisions('access')
   } catch (caught: any) {
     accessError.value = conflictAwareError(caught, '移除访问密码失败')
   } finally {
@@ -460,8 +493,8 @@ async function saveStartup() {
     startup.value = value
     startupDraft.value = value
     startupNotice.value = '启动设置已保存，将在下次启动 WhaleLife 时生效。'
-    // 这次写入会推进配置版本；同步访问表单的版本号，避免紧接着保存访问设置时被判为冲突。
-    await syncAccessRevision()
+    // 这次写入会推进配置版本；同步其他分区的版本号，避免紧接着保存访问或网络设置时被判为冲突。
+    await syncSharedRevisions('startup')
   } catch (caught: any) {
     startupError.value = conflictAwareError(caught, '保存启动设置失败')
   } finally {
@@ -594,6 +627,7 @@ async function saveNetwork() {
     applyNetworkDraft(data)
     testResult.value = null
     networkNotice.value = '网络设置已保存。'
+    void syncSharedRevisions('network')
   } catch (caught: any) {
     networkError.value = conflictAwareError(caught, '保存网络设置失败')
   } finally {
@@ -865,6 +899,8 @@ async function loadCacheModels() {
 
 function onModelChange(value: string) {
   if (value === selectedModel.value) return
+  // 切换模型时中止在途付费测试，防止旧请求继续产生费用或回包覆盖新模型。
+  if (diagTesting.value) cancelDiagTestRun()
   selectedModel.value = value
   diag.value = null
   diagError.value = ''
@@ -876,6 +912,7 @@ function onModelChange(value: string) {
 }
 
 function reloadCache() {
+  if (diagTesting.value) cancelDiagTestRun()
   diagTestConfirm.value = false
   diagApplyConfirm.value = ''
   diagActionError.value = ''
@@ -914,7 +951,7 @@ async function submitDiagTest() {
       confirm_token: data.confirm_token,
       confirm_paid: true,
     }, { signal: controller.signal })
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || selectedModel.value !== data.model) return
     diagTestConfirm.value = false
     const next: CacheDiagnostics = { ...data, result }
     delete next.confirm_token
@@ -925,12 +962,18 @@ async function submitDiagTest() {
   } catch (caught: any) {
     const aborted = controller.signal.aborted || caught?.name === 'AbortError'
     if (aborted) {
-      diagTestConfirm.value = false
-      diagActionNotice.value = '对照测试已取消，未保存任何设置。'
-    } else diagActionError.value = conflictAwareError(caught, '对照测试失败')
+      if (selectedModel.value === data.model) {
+        diagTestConfirm.value = false
+        diagActionNotice.value = '对照测试已取消，未保存任何设置。'
+      }
+    } else if (selectedModel.value === data.model) {
+      diagActionError.value = conflictAwareError(caught, '对照测试失败')
+    }
   } finally {
-    if (diagAbort === controller) diagAbort = null
-    diagTesting.value = false
+    if (diagAbort === controller) {
+      diagAbort = null
+      diagTesting.value = false
+    }
   }
 }
 
@@ -967,9 +1010,12 @@ async function submitDiagApply() {
     }
     if (mode === 'enable' && data.result?.test_id) payload.test_id = data.result.test_id
     await post('/api/cache-diagnostics/apply', payload)
-    diagApplyConfirm.value = ''
-    diagActionNotice.value = mode === 'enable' ? '已开启缓存优化。' : '已关闭缓存优化，恢复标准布局。'
-    await loadDiagnostics()
+    if (selectedModel.value === data.model) {
+      diagApplyConfirm.value = ''
+      diagActionNotice.value = mode === 'enable' ? '已开启缓存优化。' : '已关闭缓存优化，恢复标准布局。'
+      await loadDiagnostics()
+    }
+    void syncSharedRevisions('cache')
   } catch (caught: any) {
     diagActionError.value = conflictAwareError(caught, '保存缓存优化设置失败')
   } finally {

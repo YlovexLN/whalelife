@@ -8,20 +8,28 @@ import PageHeader from '@/components/layout/PageHeader.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Icon from '@/components/ui/Icon.vue'
+import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import {
   clearPendingRound as clearPendingEntry,
   landedExternalIds,
+  markSendingNudgesUnknown,
+  NUDGE_STORAGE_KEY,
+  parsePendingNudges,
   pendingLimitReached,
   readDraft,
   reconcileEchoes,
-  sessionDrafts,
   reconcilePending,
+  reconcilePendingNudges,
+  recordPendingNudge,
   rememberPendingRound as rememberPendingEntry,
+  sessionDrafts,
   stashDraft as stashDraftEntry,
+  visiblePendingNudges,
   type Draft,
+  type PendingNudge,
   type PendingRound,
   type PendingRounds,
 } from '@/lib/chat-drafts'
@@ -114,17 +122,40 @@ let fileInputEl: HTMLInputElement | null = null
 // 旧会话迁移只做一次：之后都用主干已确定的当前会话。
 let legacySessionMigrated = false
 let resizeObserver: ResizeObserver | undefined
-// 本轮补充（append）在途记录：messageId -> 原文，回执失败时据此把原文放回输入框。
-const pendingAppends = new Map<string, string>()
-// 补充发起时所属会话：回执晚到时据此判断要不要恢复进当前输入框。
-const pendingAppendSessions = new Map<string, string>()
-// 未送达的补充按会话保存原文，切回原会话时提示可恢复，不自动拼进别的会话。
-const unsentAppends = new Map<string, string[]>()
-const unsentAppendsVersion = ref(0)
-const currentUnsentAppends = computed(() => {
-  unsentAppendsVersion.value
-  return pendingUnsentFor(sessionId.value)
-})
+// 顶部会话改名（对齐旧控制台 core/ui/app.js renameSession）。
+const renameOpen = ref(false)
+const renameDraft = ref("")
+const renaming = ref(false)
+const renameError = ref("")
+
+// 本轮补充（append）持久化跟踪：按 messageId 绑定发起会话，断线/刷新后可与历史对账或手动恢复。
+const pendingNudges = ref<PendingNudge[]>(readNudgesStorage())
+const nudgeSaveFailed = ref(false)
+const currentUnsentAppends = computed(() => visiblePendingNudges(pendingNudges.value, sessionId.value))
+
+function readNudgesStorage(): PendingNudge[] {
+  try {
+    return parsePendingNudges(window.sessionStorage.getItem(NUDGE_STORAGE_KEY))
+  } catch {
+    return []
+  }
+}
+
+function saveNudgesStorage(list: PendingNudge[] = pendingNudges.value) {
+  try {
+    if (list.length) window.sessionStorage.setItem(NUDGE_STORAGE_KEY, JSON.stringify(list))
+    else window.sessionStorage.removeItem(NUDGE_STORAGE_KEY)
+    nudgeSaveFailed.value = false
+  } catch {
+    nudgeSaveFailed.value = true
+  }
+}
+
+function updatePendingNudges(next: PendingNudge[]) {
+  if (next === pendingNudges.value) return
+  pendingNudges.value = next
+  saveNudgesStorage(next)
+}
 
 // ---- 按会话隔离的输入草稿 ----
 // 每个会话各自保存未发送的文字与图片草稿；切换会话不会把 A 的草稿带进 B 发出去。
@@ -533,7 +564,7 @@ function applyHistoryPage(page: HistoryPage, older: boolean) {
     paging.value = { total, start, end: paging.value.end, hasMore }
     return
   }
-  // 历史已落库的待确认轮次清掉；未落库的继续保留在待确认区。
+  // 历史已落库的待确认轮次与待确认补充清掉；未落库的继续保留。
   const sid = sessionId.value
   if (sid) {
     const next = reconcilePending(pendingRounds.value, sid, landed)
@@ -541,6 +572,7 @@ function applyHistoryPage(page: HistoryPage, older: boolean) {
       pendingRounds.value = next
       savePendingRounds()
     }
+    updatePendingNudges(reconcilePendingNudges(pendingNudges.value, sid, landed))
   }
   // 本轮补充的本地回显：历史里已有同 messageId 的行就用历史行，否则保留回显避免看不到。
   messages.value = reconcileEchoes(rows, messages.value, landed)
@@ -956,28 +988,20 @@ function handleReasoning(data: any) {
   scheduleStick()
 }
 
-// 本轮补充回执：accepted/duplicate 只提示并保留回显；其余状态撤掉回显，
-// 原文只在发起时所属会话仍为当前会话时放回输入框，否则存进该会话待恢复列表。
+// 本轮补充回执：accepted/duplicate 只提示并清掉跟踪项；其余状态撤掉回显，
+// 按发起会话隔离保存，绝不覆盖或拼接进已有草稿。
 function handleAppendResult(data: any) {
   const messageId = typeof data.messageId === "string" ? data.messageId : ""
-  const original = messageId ? pendingAppends.get(messageId) ?? "" : ""
-  const origin = messageId ? pendingAppendSessions.get(messageId) ?? "" : ""
-  if (messageId) {
-    pendingAppends.delete(messageId)
-    pendingAppendSessions.delete(messageId)
-  }
+  const tracked = messageId ? pendingNudges.value.find((item) => item.messageId === messageId) : undefined
   const status = typeof data.status === "string" ? data.status : ""
-  if (status === "accepted") {
-    hint.value = "已并入本轮"
-    return
-  }
-  if (status === "duplicate") {
-    hint.value = "这句已经并进去了"
+  if (status === "accepted" || status === "duplicate") {
+    if (tracked) updatePendingNudges(pendingNudges.value.filter((item) => item.messageId !== messageId))
+    hint.value = status === "accepted" ? "已并入本轮" : "这句已经并进去了"
     return
   }
   let message = ""
   if (status === "full") message = "本轮补充已满，这句没进去"
-  else if (status === "closed") message = "本轮未接收这条补充，可以重发"
+  else if (status === "closed") message = data.reason === "queued" ? "这一轮还在排队，开始回复后可以再补充" : "本轮未接收这条补充，可以重发"
   else if (status === "rejected") {
     const reason = typeof data.error === "string" && data.error.trim() ? data.error.trim() : "补充失败"
     message = reason
@@ -985,50 +1009,46 @@ function handleAppendResult(data: any) {
     message = typeof data.error === "string" && data.error ? data.error : "这笔补充没有送达，可以重发"
   }
   if (messageId) removeNudgeEcho(messageId)
-  // 服务端在未受理时会把原文回传，优先用本地记录，回执 text 兜底。
-  const restore = original || (typeof data.text === "string" ? data.text : "")
+  const restore = tracked?.text || (typeof data.text === "string" ? data.text : "")
+  const origin = tracked?.session || (typeof data.session === "string" ? data.session : "")
   if (origin && origin !== sessionId.value) {
-    // 回执晚到且已切换会话：留在原会话，不拼进当前会话的草稿。
-    if (restore) queueUnsentAppend(origin, restore)
+    // 回执晚到且已切换会话：留在原会话并持久化，不碰当前会话的输入框。
+    if (restore) {
+      const id = messageId || "nudge_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+      updatePendingNudges(recordPendingNudge(pendingNudges.value, { session: origin, messageId: id, text: restore, status: "failed" }))
+    }
     hint.value = "原会话有一句补充没送进去，切回该会话可恢复。"
     return
   }
   turnError.value = message
-  // 同一会话里已经有草稿时也不直接拼进去：单独保留，由用户决定是否合并或丢弃。
+  // 同一会话里已经有草稿或图片时，保留在待恢复区，不直接拼进输入框。
   if (restore && (composer.value.trim() || attachments.value.length)) {
-    queueUnsentAppend(origin || sessionId.value, restore)
-    hint.value = "有一句补充没送进去，已单独保留；可在上方选择放回输入框或丢弃。"
+    const id = messageId || "nudge_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+    const targetSession = origin || sessionId.value
+    if (targetSession) {
+      updatePendingNudges(recordPendingNudge(pendingNudges.value, { session: targetSession, messageId: id, text: restore, status: "failed" }))
+    }
+    hint.value = "有一句补充没送进去，已单独保留；请先处理当前草稿，再选择放回输入框或丢弃。"
     return
   }
+  if (tracked) updatePendingNudges(pendingNudges.value.filter((item) => item.messageId !== messageId))
   restoreToComposer(restore)
 }
 
-function queueUnsentAppend(session: string, text: string) {
-  if (!session || !text) return
-  const list = unsentAppends.get(session) ?? []
-  if (list.includes(text)) return
-  unsentAppends.set(session, list.concat(text))
-  unsentAppendsVersion.value += 1
+// 把未送达/待确认补充放回输入框：输入框已有草稿或图片时不拼接，先提示处理（对齐主干 eb4095d）。
+function restoreUnsentAppend(item: PendingNudge) {
+  if (item.session !== sessionId.value || switching.value) return
+  if (composer.value.trim() || attachments.value.length) {
+    turnError.value = "请先处理输入框中的草稿或图片，再取回这条补充。"
+    return
+  }
+  composer.value = item.text
+  updatePendingNudges(pendingNudges.value.filter((entry) => entry.messageId !== item.messageId))
+  turnError.value = ""
 }
 
-// 切回原会话时把未送达的补充提示出来，由用户决定是否恢复进输入框。
-function pendingUnsentFor(session: string) {
-  return unsentAppends.get(session) ?? []
-}
-
-function restoreUnsentAppend(session: string, text: string) {
-  const list = (unsentAppends.get(session) ?? []).filter((item) => item !== text)
-  if (list.length) unsentAppends.set(session, list)
-  else unsentAppends.delete(session)
-  unsentAppendsVersion.value += 1
-  if (session === sessionId.value) restoreToComposer(text)
-}
-
-function discardUnsentAppend(session: string, text: string) {
-  const list = (unsentAppends.get(session) ?? []).filter((item) => item !== text)
-  if (list.length) unsentAppends.set(session, list)
-  else unsentAppends.delete(session)
-  unsentAppendsVersion.value += 1
+function discardUnsentAppend(item: PendingNudge) {
+  updatePendingNudges(pendingNudges.value.filter((entry) => entry.messageId !== item.messageId))
 }
 
 function removeNudgeEcho(messageId: string) {
@@ -1120,6 +1140,12 @@ function failTurn(data: any) {
 }
 
 function handleSocketClosed() {
+  // 断线时在途补充可能已进服务端也可能没进去：先标记为待确认，重连后按历史 messageId 核销。
+  const marked = markSendingNudgesUnknown(pendingNudges.value)
+  if (marked !== pendingNudges.value) {
+    updatePendingNudges(marked)
+    needsResync = true
+  }
   const pending = pendingSend.value
   if (!pending) return
   // 断线时可能尚未落库：先把这一轮的图片与配文记成待确认，重连后可在待确认区恢复或丢弃。
@@ -1378,9 +1404,58 @@ async function resetSessionSelect() {
   if (!disposed) sessionId.value = keep
 }
 
+function startSessionRename() {
+  if (!sessionId.value || switching.value || renaming.value) return
+  const current = sessionOptions.value.find((item) => item.id === sessionId.value)
+  renameDraft.value = current?.name || sessionId.value
+  renameError.value = ""
+  renameOpen.value = true
+}
+
+function cancelSessionRename() {
+  renameOpen.value = false
+  renameDraft.value = ""
+  renameError.value = ""
+}
+
+async function submitSessionRename() {
+  const targetId = sessionId.value
+  if (!targetId || renaming.value) return
+  const name = renameDraft.value.trim()
+  if (!name) {
+    renameError.value = "会话名称不能为空。"
+    return
+  }
+  if ([...name].length > 80) {
+    renameError.value = "会话名称不能超过 80 字。"
+    return
+  }
+  renaming.value = true
+  renameError.value = ""
+  try {
+    const result = await post<{ id: string; name: string }>("/api/memory/session/rename", { id: targetId, name })
+    if (disposed) return
+    const savedName = typeof result?.name === "string" && result.name ? result.name : name
+    // 按发起时的 targetId 更新列表：保存期间若已切会话，不误改当前会话标题。
+    sessions.value = sessions.value.map((item) => (item.id === targetId ? { ...item, name: savedName } : item))
+    if (sessionId.value === targetId) {
+      renameOpen.value = false
+      renameDraft.value = ""
+      hint.value = "会话名称已保存"
+    }
+    void refreshSessions()
+  } catch (caught: any) {
+    if (!disposed && sessionId.value === targetId) renameError.value = errorText(caught, "改名失败")
+  } finally {
+    if (!disposed) renaming.value = false
+  }
+}
+
 async function selectSession(nextId: string) {
   if (!nextId || nextId === sessionId.value || busy.value || switching.value) return
   switching.value = true
+  renameOpen.value = false
+  renameError.value = ""
   actionError.value = ""
   olderError.value = ""
   turnError.value = ""
@@ -1411,6 +1486,8 @@ async function selectSession(nextId: string) {
 async function createSession() {
   if (busy.value || switching.value) return
   switching.value = true
+  renameOpen.value = false
+  renameError.value = ""
   actionError.value = ""
   olderError.value = ""
   turnError.value = ""
@@ -1521,9 +1598,15 @@ function sendAppend() {
     turnError.value = "本轮还没有开始，请稍候再补充。"
     return
   }
-  const messageId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
-  pendingAppends.set(messageId, text)
-  pendingAppendSessions.set(messageId, sessionId.value)
+  const sid = sessionId.value
+  const messageId = "nudge_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+  try {
+    ws.send(JSON.stringify({ append: true, session: sid, turn, text, messageId }))
+  } catch (caught: any) {
+    turnError.value = "补充未发出：" + errorText(caught, "连接异常") + "，原文已留在输入框。"
+    return
+  }
+  updatePendingNudges(recordPendingNudge(pendingNudges.value, { session: sid, messageId, text, status: "sending" }))
   // 本地回显这条补充：本轮结束后按 messageId 与历史核对，已落库用历史行，否则保留回显。
   messages.value.push({
     key: "n_" + messageId,
@@ -1537,14 +1620,6 @@ function sendAppend() {
   turnError.value = ""
   hint.value = "正在补充本轮…"
   scheduleStick()
-  try {
-    ws.send(JSON.stringify({ append: true, turn, text, messageId }))
-  } catch (caught: any) {
-    pendingAppends.delete(messageId)
-    composer.value = text
-    turnError.value = "补充失败：" + errorText(caught, "连接异常") + " 原文已放回输入框。"
-    return
-  }
 }
 
 function requestStop() {
@@ -1604,10 +1679,11 @@ onUnmounted(() => {
     cancelAnimationFrame(rafId)
     rafId = 0
   }
-  // 离开对话页时把当前草稿存进共享表，回到对话页可恢复。
+  // 离开对话页时把当前草稿存进共享表，在途补充转为待确认（回到对话页与历史对账）。
   stashDraft()
   attachments.value = []
-  pendingAppends.clear()
+  const marked = markSendingNudgesUnknown(pendingNudges.value)
+  if (marked !== pendingNudges.value) saveNudgesStorage(marked)
   const ws = socket
   socket = null
   if (ws) {
@@ -1641,12 +1717,44 @@ onUnmounted(() => {
             <option v-if="!sessionOptions.length" value="">暂无会话</option>
             <option v-for="item in sessionOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
           </Select>
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="!sessionId || switching || renaming"
+            title="修改当前会话名称"
+            @click="startSessionRename"
+          >
+            改名
+          </Button>
           <Button variant="outline" size="sm" :disabled="busy || switching" @click="createSession">
             <Icon name="plus" />新会话
           </Button>
         </div>
       </template>
     </PageHeader>
+
+    <form
+      v-if="renameOpen && sessionId"
+      class="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+      @submit.prevent="submitSessionRename"
+    >
+      <label for="whalelife-chat-rename" class="shrink-0 font-medium text-foreground">会话名称</label>
+      <Input
+        id="whalelife-chat-rename"
+        v-model="renameDraft"
+        maxlength="80"
+        placeholder="给这个会话取个名字"
+        class="h-8 min-w-[10rem] flex-1 text-xs"
+        :disabled="renaming"
+      />
+      <div class="flex shrink-0 items-center gap-1.5">
+        <Button type="submit" size="sm" :disabled="renaming">
+          <Icon name="check" />{{ renaming ? "保存中…" : "保存名称" }}
+        </Button>
+        <Button type="button" variant="ghost" size="sm" :disabled="renaming" @click="cancelSessionRename">取消</Button>
+      </div>
+      <p v-if="renameError" role="alert" class="w-full text-[11px] text-destructive">{{ renameError }}</p>
+    </form>
 
     <div
       v-if="sessionId"
@@ -1882,22 +1990,25 @@ onUnmounted(() => {
         <p v-if="hint" role="status" class="mb-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground break-all">{{ hint }}</p>
         <p v-if="attachError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ attachError }}</p>
 
-        <!-- 未送达的补充：只留在原会话，切回来时可恢复或丢弃 -->
+        <!-- 未送达或断线待确认的补充：按会话隔离并持久化，不覆盖已有草稿 -->
         <div
           v-if="currentUnsentAppends.length"
           class="mb-2 flex flex-col gap-1.5 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs leading-relaxed text-warning"
           role="region"
           aria-label="未送达的补充"
         >
+          <p v-if="nudgeSaveFailed" role="alert">待确认补充未能写入浏览器会话缓存，刷新前请处理。</p>
           <div
-            v-for="text in currentUnsentAppends"
-            :key="text"
+            v-for="item in currentUnsentAppends"
+            :key="item.messageId"
             class="flex flex-wrap items-center justify-between gap-2"
           >
-            <span class="min-w-0 flex-1 break-all">有一句补充没送进去：{{ text }}</span>
+            <span class="min-w-0 flex-1 break-all">
+              {{ item.status === "unknown" ? "这条补充在断线前未确认是否送达：" : "有一句补充没送进去：" }}{{ item.text }}
+            </span>
             <span class="flex shrink-0 items-center gap-2">
-              <Button variant="outline" size="sm" @click="restoreUnsentAppend(sessionId, text)">放回输入框</Button>
-              <Button variant="ghost" size="sm" @click="discardUnsentAppend(sessionId, text)">丢弃</Button>
+              <Button variant="outline" size="sm" @click="restoreUnsentAppend(item)">放回输入框</Button>
+              <Button variant="ghost" size="sm" @click="discardUnsentAppend(item)">丢弃</Button>
             </span>
           </div>
         </div>

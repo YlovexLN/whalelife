@@ -475,7 +475,8 @@ function cancelRename() {
 }
 
 async function submitRename() {
-  if (renaming.value || !selectedId.value) return
+  const targetId = selectedId.value
+  if (renaming.value || !targetId) return
   const name = renameDraft.value.trim()
   if (!name) {
     actionError.value = "会话名称不能为空。"
@@ -489,12 +490,16 @@ async function submitRename() {
   actionError.value = ""
   actionNotice.value = ""
   try {
-    const result = await post<{ id: string; name: string }>("/api/memory/session/rename", { id: selectedId.value, name })
-    renameOpen.value = false
-    actionNotice.value = "会话已改名为「" + result.name + "」。"
-    await Promise.all([loadDetail(), loadCatalog()])
+    const result = await post<{ id: string; name: string }>("/api/memory/session/rename", { id: targetId, name })
+    if (selectedId.value === targetId) {
+      renameOpen.value = false
+      actionNotice.value = "会话已改名为「" + result.name + "」。"
+      await Promise.all([loadDetail(), loadCatalog()])
+    } else {
+      await loadCatalog()
+    }
   } catch (caught: any) {
-    actionError.value = String(caught?.message ?? "改名失败")
+    if (selectedId.value === targetId) actionError.value = String(caught?.message ?? "改名失败")
   } finally {
     renaming.value = false
   }

@@ -114,7 +114,57 @@ a { color: var(--wl-primary); }
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+  container-type: inline-size;
 }
+/* 工作台/列表型基础页：利用更宽的 iframe 区域，同时在窄屏自动收窄。 */
+.wl-page-wide { max-width: 1360px; }
+/* 响应式主从分栏（宽屏左右、窄屏上下），适合配置+预览、列表+详情、过滤+表格。 */
+.wl-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  min-width: 0;
+}
+.wl-split > * { min-width: 0; }
+@media (min-width: 860px) {
+  .wl-split { grid-template-columns: minmax(260px, 320px) minmax(0, 1fr); align-items: start; }
+}
+/* 轻量分页签，适配方案 A2 工作台/多分区页面。 */
+.wl-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px;
+  border: 1px solid var(--wl-border);
+  border-radius: var(--wl-radius);
+  background: var(--wl-muted);
+}
+.wl-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: calc(var(--wl-radius) - 4px);
+  background: transparent;
+  color: var(--wl-muted-fg);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+}
+.wl-tab[aria-selected="true"], .wl-tab.is-active {
+  background: var(--wl-card);
+  color: var(--wl-fg);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 0.06);
+}
+/* 指标/状态卡（方案 A2 概览/监控类插件）。 */
+.wl-stat { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.wl-stat-label { font-size: 12px; color: var(--wl-muted-fg); }
+.wl-stat-value { font-size: clamp(18px, 2.2vw, 24px); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .wl-header {
   display: flex;
   flex-wrap: wrap;
@@ -298,7 +348,7 @@ a { color: var(--wl-primary); }
 }
 
 @media (pointer: coarse) {
-  .wl-btn, .wl-input, .wl-select, .wl-textarea { min-height: 44px; }
+  .wl-btn, .wl-tab, .wl-input, .wl-select, .wl-textarea { min-height: 44px; }
   .wl-check input { width: 20px; height: 20px; }
 }
 

@@ -116,3 +116,76 @@ export function reconcileEchoes<T extends LocalEcho>(rows: T[], local: T[], land
   const echoes = local.filter((item) => item.nudge && item.externalId && !landed.has(item.externalId))
   return echoes.length ? rows.concat(echoes) : rows
 }
+
+// ---- 补充消息（nudge）按会话持久化与历史对账（对齐 core/ui/app.js eb4095d） ----
+export const NUDGE_STORAGE_KEY = 'whalelife.pendingNudges'
+export const NUDGE_ID_PATTERN = /^(?:nudge|web)_[A-Za-z0-9_-]{6,48}$/
+
+export type NudgeStatus = 'sending' | 'failed' | 'unknown'
+
+export interface PendingNudge {
+  session: string
+  messageId: string
+  text: string
+  status: NudgeStatus
+}
+
+/** 从 sessionStorage 反序列化待确认/失败补充；重载后原 sending 条目转为 unknown（待核对历史）。 */
+export function parsePendingNudges(raw: string | null | undefined): PendingNudge[] {
+  if (!raw) return []
+  try {
+    const items = JSON.parse(raw)
+    if (!Array.isArray(items)) return []
+    const seen = new Set<string>()
+    const result: PendingNudge[] = []
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const row = item as Record<string, unknown>
+      if (typeof row.session !== 'string' || !row.session) continue
+      if (typeof row.text !== 'string' || !row.text.trim()) continue
+      if (typeof row.messageId !== 'string' || !NUDGE_ID_PATTERN.test(row.messageId)) continue
+      if (seen.has(row.messageId)) continue
+      seen.add(row.messageId)
+      result.push({
+        session: row.session,
+        messageId: row.messageId,
+        text: row.text,
+        status: row.status === 'failed' ? 'failed' : 'unknown',
+      })
+    }
+    return result
+  } catch {
+    return []
+  }
+}
+
+/** 把一条新发出的补充加入跟踪表（按 messageId 去重）。 */
+export function recordPendingNudge(list: PendingNudge[], entry: PendingNudge): PendingNudge[] {
+  if (!entry.session || !entry.text.trim() || !NUDGE_ID_PATTERN.test(entry.messageId)) return list
+  const next = list.filter((item) => item.messageId !== entry.messageId)
+  return next.concat(entry)
+}
+
+/** 断线时把尚未收到回执的 sending 补充转为 unknown，重连对账后仍未落库的会提示用户选择重发或丢弃。 */
+export function markSendingNudgesUnknown(list: PendingNudge[]): PendingNudge[] {
+  let changed = false
+  const next = list.map((item) => {
+    if (item.status !== 'sending') return item
+    changed = true
+    return { ...item, status: 'unknown' as const }
+  })
+  return changed ? next : list
+}
+
+/** 历史中已出现同 messageId 的行时，从该会话的待确认补充中移除（其他会话不动）。 */
+export function reconcilePendingNudges(list: PendingNudge[], session: string, landed: Set<string>): PendingNudge[] {
+  if (!list.length || !session || !landed.size) return list
+  const next = list.filter((item) => item.session !== session || !landed.has(item.messageId))
+  return next.length === list.length ? list : next
+}
+
+/** 当前会话需要展示给用户的未送达/待确认补充（不含正在等待回执的 sending）。 */
+export function visiblePendingNudges(list: PendingNudge[], session: string): PendingNudge[] {
+  if (!session) return []
+  return list.filter((item) => item.session === session && item.status !== 'sending')
+}

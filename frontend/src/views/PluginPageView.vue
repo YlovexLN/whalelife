@@ -182,15 +182,56 @@ const ownerPlugin = computed<any | null>(() => {
   return plugins.value.find((plugin: any) => plugin?.id === id) ?? null
 })
 const ownerActive = computed(() => ownerPlugin.value?.status === "active")
-// 属于声明 console.groupChildren 的父插件的子插件：页面收在父入口下。
-const parentPlugin = computed<any | null>(() => {
+function belongsToPlugin(id: string, parent: string) {
+  return id === parent || id.startsWith(parent + "/")
+}
+
+// 当前插件归属的父分组根（声明 console.groupChildren === true 的最外层祖先或自身）。
+const groupRootPlugin = computed<any | null>(() => {
   const id = ownerId.value
   if (!id) return null
   return (
     plugins.value
-      .filter((plugin: any) => plugin?.console?.groupChildren === true && typeof plugin.id === "string" && plugin.id !== id && id.startsWith(plugin.id + "/"))
-      .sort((a: any, b: any) => b.id.length - a.id.length)[0] ?? null
+      .filter((plugin: any) => plugin?.console?.groupChildren === true && typeof plugin.id === "string" && belongsToPlugin(id, plugin.id))
+      .sort((a: any, b: any) => a.id.length - b.id.length)[0] ?? null
   )
+})
+// 属于声明 console.groupChildren 的父插件的子插件：用于提示来源。
+const parentPlugin = computed<any | null>(() => {
+  const root = groupRootPlugin.value
+  if (!root || root.id === ownerId.value) return null
+  return root
+})
+// 同组父子插件成员列表（用于父插件入口内的二级标签切换，对齐 core/ui/extensions.js familyNavigation）。
+const familyMembers = computed<any[]>(() => {
+  const root = groupRootPlugin.value
+  if (!root) return []
+  return plugins.value.filter((plugin: any) => typeof plugin?.id === "string" && belongsToPlugin(plugin.id, root.id))
+})
+const familyChildren = computed<any[]>(() => {
+  const root = groupRootPlugin.value
+  if (!root) return []
+  return familyMembers.value.filter((plugin: any) => plugin.id !== root.id)
+})
+function familyMemberLabel(plugin: any) {
+  const root = groupRootPlugin.value
+  if (!root || plugin.id === root.id) return String(plugin?.name || plugin?.id || "") + " 设置"
+  const parts = familyMembers.value
+    .filter((ancestor: any) => ancestor.id !== root.id && belongsToPlugin(plugin.id, ancestor.id))
+    .sort((a: any, b: any) => a.id.length - b.id.length)
+    .map((ancestor: any) => String(ancestor.name || ancestor.id))
+  return parts.join(" / ") || String(plugin?.name || plugin?.id || "")
+}
+function familyDotClass(status: unknown) {
+  if (status === "active") return "bg-success"
+  if (status === "failed") return "bg-destructive"
+  return "bg-muted-foreground/45"
+}
+// 当前插件注册了多个设置/导航页面时，展示页面切换链接条。
+const ownerPages = computed<PluginPageEntry[]>(() => {
+  const id = ownerId.value
+  if (!id) return []
+  return entries.value.filter((entry) => entry.owner === id && (entry.settings || entry.navigation))
 })
 const pluginStatusLabels: Record<string, string> = {
   active: "运行中",
@@ -353,9 +394,55 @@ onUnmounted(() => {
     <Icon name="puzzle" class="mt-0.5" />
     <p class="min-w-0 break-all font-mono text-xs leading-relaxed text-muted-foreground">{{ resolvedPath }}</p>
   </div>
-  <p v-if="parentPlugin" class="mb-3 text-xs text-muted-foreground">
+  <!-- 父子插件组内标签栏：在父插件与各子插件之间直接切换（与旧控制台 familyNavigation 一致）。 -->
+  <nav
+    v-if="groupRootPlugin && familyChildren.length"
+    aria-label="父子插件"
+    class="mb-3 flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 py-2"
+  >
+    <a
+      :href="'#plugin:' + encodeURIComponent(groupRootPlugin.id)"
+      :aria-current="ownerId === groupRootPlugin.id ? 'page' : undefined"
+      class="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      :class="ownerId === groupRootPlugin.id ? 'bg-primary-soft text-accent-foreground' : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground'"
+    >
+      <span class="size-1.5 shrink-0 rounded-full" :class="familyDotClass(groupRootPlugin.status)" aria-hidden="true" />
+      <span>{{ familyMemberLabel(groupRootPlugin) }}</span>
+    </a>
+    <span class="px-1 text-[11px] text-muted-foreground">子插件</span>
+    <a
+      v-for="child in familyChildren"
+      :key="child.id"
+      :href="'#plugin:' + encodeURIComponent(child.id)"
+      :aria-current="ownerId === child.id ? 'page' : undefined"
+      class="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      :class="ownerId === child.id ? 'bg-primary-soft text-accent-foreground' : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground'"
+    >
+      <span class="size-1.5 shrink-0 rounded-full" :class="familyDotClass(child.status)" aria-hidden="true" />
+      <span>{{ familyMemberLabel(child) }}</span>
+    </a>
+  </nav>
+  <p v-else-if="parentPlugin" class="mb-3 text-xs text-muted-foreground">
     属于父插件「{{ parentPlugin.name || parentPlugin.id }}」<a :href="'#plugin:' + encodeURIComponent(parentPlugin.id)" class="ml-1 text-accent-foreground underline-offset-4 hover:underline">打开父插件设置</a>
   </p>
+
+  <!-- 同一插件有多个入口页面时的快捷切换条 -->
+  <nav
+    v-if="ownerPages.length > 1 && !pageBlocked"
+    aria-label="插件页面"
+    class="mb-3 flex flex-wrap items-center gap-1.5"
+  >
+    <a
+      v-for="page in ownerPages"
+      :key="page.path"
+      :href="'#extension:' + encodeURIComponent(page.path)"
+      :aria-current="page.path === resolvedPath ? 'page' : undefined"
+      class="inline-flex min-h-8 items-center rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      :class="page.path === resolvedPath ? 'border-primary/40 bg-primary-soft text-accent-foreground' : 'border-border bg-card text-muted-foreground hover:bg-accent hover:text-accent-foreground'"
+    >
+      {{ page.title || page.path }}
+    </a>
+  </nav>
 
   <Alert v-if="statusError && resolvedPath" tone="muted" class="mb-3 break-all">
     无法读取插件页面列表（{{ statusError }}），无法确认该页面是否仍然有效；仍会尝试加载。
