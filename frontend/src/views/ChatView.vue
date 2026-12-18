@@ -16,15 +16,20 @@ import {
   clearPendingRound as clearPendingEntry,
   landedExternalIds,
   markSendingNudgesUnknown,
+  mergePendingRounds,
   NUDGE_STORAGE_KEY,
   parsePendingNudges,
+  parsePendingRounds,
   pendingLimitReached,
+  PENDING_LEGACY_NEW_KEY,
+  PENDING_SHARED_KEY,
   readDraft,
   reconcileEchoes,
   reconcilePending,
   reconcilePendingNudges,
   recordPendingNudge,
   rememberPendingRound as rememberPendingEntry,
+  serializePendingRounds,
   sessionDrafts,
   stashDraft as stashDraftEntry,
   visiblePendingNudges,
@@ -39,6 +44,8 @@ import {
 } from '@/lib/context-format'
 import { navigate } from '@/lib/router'
 
+const props = withDefaults(defineProps<{ status?: any }>(), { status: null })
+
 // 协议字段以 core/web.ts（/api/session、/api/session/list、/api/session/current、/ws/chat）
 // 与 core/channel-history.ts 的 conversationRows 为准，不臆造源码中不存在的字段。
 const PAGE_SIZE = 40
@@ -50,8 +57,7 @@ const MAX_IMAGES = 4
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024
 const MAX_TOTAL_BYTES = 16 * 1024 * 1024
 const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"]
-// 待确认附件：与旧控制台一致的 sessionStorage 持久化、单会话最多 5 轮、存储上限 4MiB。
-const PENDING_KEY = "whalelife.pending-attachments"
+// 待确认附件：与旧控制台共用 sessionStorage('pending-attachments')，单会话最多 5 轮、存储上限 4MiB。
 const PENDING_LIMIT = 4 * 1024 * 1024
 const PENDING_PER_SESSION = 5
 
@@ -95,7 +101,11 @@ const dragActive = ref(false)
 // 读图是异步的：按会话计数，读图未完成时不允许提交，避免只发出文字。
 const decodingBySession = ref<Record<string, number>>({})
 // 页面打开时的人格：发送时带上，若期间其他窗口切换了人格，主干会拒绝并提示刷新。
-const activePersona = ref("")
+// 优先沿用外壳已读取的状态里的人格（用户看到的预期人格），读不到时明确阻断发送。
+const activePersona = ref(typeof props.status?.persona === "string" ? props.status.persona : "")
+const personaLoading = ref(false)
+const personaError = ref("")
+const personaReady = computed(() => activePersona.value !== "")
 // 图片/音频加载失败记录：失败后在原位显示占位与路径文本。
 const failedMedia = ref<Set<string>>(new Set())
 // 顶部紧凑上下文状态条（GET /api/session/context?id=...）。
@@ -119,8 +129,6 @@ let rootEl: HTMLElement | null = null
 let panelEl: HTMLElement | null = null
 let scrollEl: HTMLElement | null = null
 let fileInputEl: HTMLInputElement | null = null
-// 旧会话迁移只做一次：之后都用主干已确定的当前会话。
-let legacySessionMigrated = false
 let resizeObserver: ResizeObserver | undefined
 // 顶部会话改名（对齐旧控制台 core/ui/app.js renameSession）。
 const renameOpen = ref(false)
@@ -182,155 +190,72 @@ watch(sessionId, (next) => {
 })
 
 // ---- 待确认附件（断线/未确认轮次） ----
-function readPendingRounds(): Record<string, PendingRound[]> {
-  const result: Record<string, PendingRound[]> = {}
+// 与旧控制台共用 sessionStorage('pending-attachments') 的旧格式：
+// { [session]: [{ clientId, text, at, images: [{ dataUrl, mimeType, ... }], imagesDegraded? }] }
+// 新版只附上可选字段，图片只存 dataUrl，不再同时存 base64。
+function readSharedPendingRounds(): PendingRounds {
   try {
-    const raw = window.sessionStorage.getItem(PENDING_KEY)
-    if (!raw) {
-      // 新版还没写过记录时，也要读取旧控制台留下的待确认图片。
-      mergeLegacyPendingRounds(result)
-      return result
-    }
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      mergeLegacyPendingRounds(result)
-      return result
-    }
-    for (const [sid, list] of Object.entries(parsed)) {
-      if (!Array.isArray(list)) continue
-      const rounds: PendingRound[] = []
-      for (const item of list) {
-        if (!item || typeof item !== "object") continue
-        const row = item as Record<string, unknown>
-        const images = Array.isArray(row.images) ? row.images.filter((img: any) => img && typeof img.dataUrl === "string" && typeof img.base64 === "string").map((img: any) => ({
-          id: typeof img.id === "string" ? img.id : uid(),
-          name: typeof img.name === "string" ? img.name : "图片",
-          mimeType: typeof img.mimeType === "string" ? img.mimeType : "image/png",
-          size: typeof img.size === "number" ? img.size : 0,
-          dataUrl: img.dataUrl,
-          base64: img.base64,
-        })) : []
-        rounds.push({
-          clientId: typeof row.clientId === "string" ? row.clientId : "",
-          text: typeof row.text === "string" ? row.text : "",
-          at: typeof row.at === "number" && Number.isFinite(row.at) ? row.at : Date.now(),
-          images,
-          ...(row.imagesDegraded === true ? { imagesDegraded: true } : {}),
-        })
-      }
-      if (rounds.length) result[sid] = rounds
-    }
-    // 兼容旧控制台写在 sessionStorage('pending-attachments') 的待确认记录：
-    // 旧版只存 { text, images:[{dataUrl,mimeType}], at, clientId }，新版也要能看到并恢复。
-    mergeLegacyPendingRounds(result)
-    return result
+    return parsePendingRounds(window.sessionStorage.getItem(PENDING_SHARED_KEY))
   } catch {
-    // 新版记录损坏时仍尝试读取旧格式。
-    mergeLegacyPendingRounds(result)
-    return result
+    return {}
   }
 }
 
-// 旧格式只迁移一次：合并后写入新键并删掉旧键，避免恢复/丢弃后再次被旧数据带回来。
-let legacyPendingMigrated = false
+// 上一版新控制台专用 key 的记录：合并进共用记录，完整写成功后才删除；写失败就原样保留。
+let legacyNewPendingKeyPresent = false
 
-function mergeLegacyPendingRounds(result: Record<string, PendingRound[]>) {
+function readLegacyNewPendingRounds(): PendingRounds {
   try {
-    const raw = window.sessionStorage.getItem("pending-attachments")
-    if (!raw) return
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
-    for (const [sid, value] of Object.entries(parsed)) {
-      const list = Array.isArray(value) ? value : [value]
-      const rounds = result[sid] ?? []
-      for (const item of list) {
-        if (!item || typeof item !== "object") continue
-        const row = item as Record<string, any>
-        if (typeof row.text !== "string" || !Array.isArray(row.images)) continue
-        const clientId = typeof row.clientId === "string" && /^web_[A-Za-z0-9_-]{4,40}$/.test(row.clientId) ? row.clientId : ""
-        if (clientId && rounds.some((entry) => entry.clientId === clientId)) continue
-        const images = row.images.filter((img: any) => img && typeof img.dataUrl === "string" && typeof img.mimeType === "string").map((img: any) => {
-          const comma = String(img.dataUrl).indexOf(",")
-          return {
-            id: uid(),
-            name: typeof img.name === "string" ? img.name : "图片",
-            mimeType: String(img.mimeType),
-            size: typeof img.size === "number" ? img.size : 0,
-            dataUrl: String(img.dataUrl),
-            base64: comma >= 0 ? String(img.dataUrl).slice(comma + 1) : "",
-          }
-        }).filter((img: any) => img.base64)
-        if (!images.length && row.imagesDegraded !== true) continue
-        rounds.push({
-          clientId,
-          text: row.text,
-          at: typeof row.at === "number" && Number.isFinite(row.at) ? row.at : Date.now(),
-          images,
-          ...(images.length ? {} : { imagesDegraded: true }),
-        })
-      }
-      if (rounds.length) result[sid] = rounds
-    }
-    legacyPendingMigrated = true
+    const raw = window.sessionStorage.getItem(PENDING_LEGACY_NEW_KEY)
+    if (!raw) return {}
+    legacyNewPendingKeyPresent = true
+    return parsePendingRounds(raw)
   } catch {
-    // 旧格式损坏时忽略，不影响新版自己的记录。
+    return {}
   }
 }
 
-const pendingRounds = ref<PendingRounds>(readPendingRounds())
+const sharedPendingRounds = readSharedPendingRounds()
+const legacyNewPendingRounds = readLegacyNewPendingRounds()
+const pendingRounds = ref<PendingRounds>(mergePendingRounds(sharedPendingRounds, legacyNewPendingRounds))
 const pendingSaveFailed = ref(false)
 const currentPendingRounds = computed<PendingRound[]>(() => pendingRounds.value[sessionId.value] || [])
 
-function savePendingRounds(newest?: PendingRound) {
+// 完整写入共用 key；写失败或超限时不降级覆盖原记录，只提示用户本页处理。
+function savePendingRounds(): boolean {
   const entries = pendingRounds.value
-  const imageRounds = Object.values(entries).flat().reverse()
-    .filter((entry) => entry.images.length)
-    .sort((a, b) => b.at - a.at || Number(b === newest) - Number(a === newest))
-  const degraded = new Set<PendingRound>()
-  const encoder = new TextEncoder()
-  const serialize = () => JSON.stringify(Object.fromEntries(Object.entries(entries).map(
-    ([id, list]) => [id, list.map((entry) => {
-      if (degraded.has(entry)) return { ...entry, images: [], imagesDegraded: true }
-      if (!entry.images.length || !entry.imagesDegraded) return entry
-      const saved = { ...entry }
-      delete saved.imagesDegraded
-      return saved
-    })],
-  )))
-  pendingSaveFailed.value = false
-  let serialized = serialize()
-  while (encoder.encode(serialized).length > PENDING_LIMIT && imageRounds[degraded.size]) {
-    degraded.add(imageRounds[degraded.size])
-    serialized = serialize()
-  }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (encoder.encode(serialized).length > PENDING_LIMIT) break
-    try {
-      window.sessionStorage.setItem(PENDING_KEY, serialized)
-      for (const entry of imageRounds) {
-        if (degraded.has(entry)) entry.imagesDegraded = true
-        else delete entry.imagesDegraded
+  try {
+    const hasEntries = Object.values(entries).some((list) => list.length)
+    if (!hasEntries) {
+      window.sessionStorage.removeItem(PENDING_SHARED_KEY)
+      pendingSaveFailed.value = false
+      if (legacyNewPendingKeyPresent) {
+        window.sessionStorage.removeItem(PENDING_LEGACY_NEW_KEY)
+        legacyNewPendingKeyPresent = false
       }
-      return
-    } catch {
-      const next = imageRounds[degraded.size]
-      if (attempt === 0 && next) {
-        degraded.add(next)
-        serialized = serialize()
-      }
+      return true
     }
+    const serialized = serializePendingRounds(entries)
+    if (new TextEncoder().encode(serialized).length > PENDING_LIMIT) {
+      pendingSaveFailed.value = true
+      return false
+    }
+    window.sessionStorage.setItem(PENDING_SHARED_KEY, serialized)
+    pendingSaveFailed.value = false
+    if (legacyNewPendingKeyPresent) {
+      window.sessionStorage.removeItem(PENDING_LEGACY_NEW_KEY)
+      legacyNewPendingKeyPresent = false
+    }
+    return true
+  } catch {
+    pendingSaveFailed.value = true
+    return false
   }
-  pendingSaveFailed.value = true
 }
 
-// 旧格式迁移：先写入新键再删旧键，避免恢复/丢弃后又被旧数据带回来。
-if (legacyPendingMigrated) {
+// 启动时把上一版专用 key 的记录并入共用 key；只有完整写入成功才删旧 key，避免丢图。
+if (legacyNewPendingKeyPresent && Object.values(legacyNewPendingRounds).some((list) => list.length)) {
   savePendingRounds()
-  try {
-    window.sessionStorage.removeItem("pending-attachments")
-  } catch {
-    // 存不进会话存储也不影响本次显示。
-  }
 }
 
 function rememberPendingRound(pending: PendingSend | null) {
@@ -348,7 +273,7 @@ function rememberPendingRound(pending: PendingSend | null) {
   const next = rememberPendingEntry(pendingRounds.value, pending.sessionId, entry, PENDING_PER_SESSION)
   if (next === pendingRounds.value) return
   pendingRounds.value = next
-  savePendingRounds(entry)
+  savePendingRounds()
 }
 
 function clearPendingRound(session: string, clientId?: string) {
@@ -409,6 +334,7 @@ const canAppend = computed(() =>
 )
 const decodingCurrent = computed(() => (decodingBySession.value[sessionId.value] ?? 0) > 0)
 const canSend = computed(() =>
+  personaReady.value &&
   (composer.value.trim().length > 0 || attachments.value.length > 0) &&
   !busy.value &&
   !switching.value &&
@@ -927,7 +853,10 @@ function handleSocketMessage(data: any) {
   if (data.type === "context") {
     // core/channels.ts：排队时 onContext({ queued: true })；人格变化时带 contextReset。
     // personaId/personaName 是本轮实际使用的人格，记下来供后续发送校验。
-    if (typeof data.personaId === "string" && data.personaId) activePersona.value = data.personaId
+    if (typeof data.personaId === "string" && data.personaId) {
+      activePersona.value = data.personaId
+      personaError.value = ""
+    }
     if (data.queued === true) hint.value = "当前会话正在处理其他请求，本轮已排队等待。"
     else if (data.contextReset === true) hint.value = "人格已更新，本轮使用新的人格上下文；旧记录保留。"
     return
@@ -988,15 +917,19 @@ function handleReasoning(data: any) {
   scheduleStick()
 }
 
-// 本轮补充回执：accepted/duplicate 只提示并清掉跟踪项；其余状态撤掉回显，
-// 按发起会话隔离保存，绝不覆盖或拼接进已有草稿。
+// 本轮补充回执：只处理仍在跟踪表里的回执。accepted/duplicate 已确认送达并移除跟踪项，
+// 之后同一 messageId 的迟到回执（如 closed）一律忽略；找不到归属的回执也忽略。
+// rejected 表示写入报错，可能已落库：保留为待确认并重新核对历史，不能直接回填导致误重发。
 function handleAppendResult(data: any) {
   const messageId = typeof data.messageId === "string" ? data.messageId : ""
-  const tracked = messageId ? pendingNudges.value.find((item) => item.messageId === messageId) : undefined
+  if (!messageId) return
+  const tracked = pendingNudges.value.find((item) => item.messageId === messageId)
+  if (!tracked || tracked.status === "failed") return
   const status = typeof data.status === "string" ? data.status : ""
+  const here = tracked.session === sessionId.value
   if (status === "accepted" || status === "duplicate") {
-    if (tracked) updatePendingNudges(pendingNudges.value.filter((item) => item.messageId !== messageId))
-    hint.value = status === "accepted" ? "已并入本轮" : "这句已经并进去了"
+    updatePendingNudges(pendingNudges.value.filter((item) => item.messageId !== messageId))
+    if (here) hint.value = status === "accepted" ? "已并入本轮" : "这句已经并进去了"
     return
   }
   let message = ""
@@ -1008,31 +941,30 @@ function handleAppendResult(data: any) {
   } else {
     message = typeof data.error === "string" && data.error ? data.error : "这笔补充没有送达，可以重发"
   }
-  if (messageId) removeNudgeEcho(messageId)
-  const restore = tracked?.text || (typeof data.text === "string" ? data.text : "")
-  const origin = tracked?.session || (typeof data.session === "string" ? data.session : "")
-  if (origin && origin !== sessionId.value) {
-    // 回执晚到且已切换会话：留在原会话并持久化，不碰当前会话的输入框。
-    if (restore) {
-      const id = messageId || "nudge_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
-      updatePendingNudges(recordPendingNudge(pendingNudges.value, { session: origin, messageId: id, text: restore, status: "failed" }))
-    }
-    hint.value = "原会话有一句补充没送进去，切回该会话可恢复。"
+  const notAccepted = status === "closed" || status === "full" || status === "cancelled"
+  removeNudgeEcho(messageId)
+  const restore = tracked.text || (typeof data.text === "string" ? data.text : "")
+  // 只有明确未受理、仍在原会话且输入区空着的 sending 补充才直接回填；其余保留在待确认区。
+  if (notAccepted && here && !switching.value && !composer.value.trim() && !attachments.value.length && tracked.status === "sending") {
+    updatePendingNudges(pendingNudges.value.filter((item) => item.messageId !== messageId))
+    if (restore) restoreToComposer(restore)
+    turnError.value = message
+    return
+  }
+  const nextStatus: PendingNudge["status"] = notAccepted ? "failed" : "unknown"
+  updatePendingNudges(pendingNudges.value.map((item) => (
+    item.messageId === messageId ? { ...item, status: nextStatus } : item
+  )))
+  if (!here) {
+    hint.value = "原会话有一句补充尚未确认，切回该会话可处理。"
     return
   }
   turnError.value = message
-  // 同一会话里已经有草稿或图片时，保留在待恢复区，不直接拼进输入框。
-  if (restore && (composer.value.trim() || attachments.value.length)) {
-    const id = messageId || "nudge_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
-    const targetSession = origin || sessionId.value
-    if (targetSession) {
-      updatePendingNudges(recordPendingNudge(pendingNudges.value, { session: targetSession, messageId: id, text: restore, status: "failed" }))
-    }
-    hint.value = "有一句补充没送进去，已单独保留；请先处理当前草稿，再选择放回输入框或丢弃。"
-    return
+  if (nextStatus === "unknown") {
+    hint.value = "补充是否送达尚未确认，请先核对历史记录，再决定是否放回输入框或丢弃。"
+    // 重新拉一次历史：若已落库，按 messageId 核销待确认记录，避免用户顺手重发。
+    void loadHistory()
   }
-  if (tracked) updatePendingNudges(pendingNudges.value.filter((item) => item.messageId !== messageId))
-  restoreToComposer(restore)
 }
 
 // 把未送达/待确认补充放回输入框：输入框已有草稿或图片时不拼接，先提示处理（对齐主干 eb4095d）。
@@ -1326,12 +1258,23 @@ async function loadOlder() {
 }
 
 // 记录页面打开时的聊天人格：发送时带上，用于发现其他窗口已切换人格。
+// 已从外壳状态拿到预期人格时，本次读取失败也要保留它，绝不能省略 persona 绕过主干校验。
 async function loadActivePersona() {
+  personaLoading.value = true
   try {
     const data = await api<{ persona?: string }>("/api/status")
-    if (!disposed && typeof data?.persona === "string" && data.persona) activePersona.value = data.persona
+    if (disposed) return
+    if (typeof data?.persona === "string" && data.persona) {
+      activePersona.value = data.persona
+      personaError.value = ""
+    } else if (!activePersona.value) {
+      personaError.value = "未读取到当前聊天人格，请重新读取后再发送。"
+    }
   } catch {
-    // 读取失败不阻塞对话；发送时只是不带人格校验。
+    if (disposed) return
+    if (!activePersona.value) personaError.value = "无法读取当前聊天人格，请重新读取后再发送。"
+  } finally {
+    if (!disposed) personaLoading.value = false
   }
 }
 
@@ -1342,19 +1285,8 @@ async function bootstrap() {
   turnError.value = ""
   hint.value = ""
   try {
-    // 与旧控制台一致：首次加载时把浏览器记住的会话作为 legacyId 交给主干做一次性迁移；
-    // 主干已有明确选择时不会用旧值覆盖（core/memory.ts currentSession）。
-    let legacyId: string | undefined
-    if (!legacySessionMigrated) {
-      try {
-        const saved = window.localStorage.getItem("whaleSession")
-        if (saved && /^[a-zA-Z0-9_-]{1,100}$/.test(saved)) legacyId = saved
-      } catch {
-        // 隐私模式下读不到 localStorage，忽略即可。
-      }
-    }
-    const current = await post<{ id?: string }>("/api/session/current", legacyId ? { legacyId } : {})
-    legacySessionMigrated = true
+    // 首次的 legacyId 会话迁移由应用级初始化统一完成（lib/session-init.ts），这里只读取已确定的结果。
+    const current = await api<{ id?: string }>("/api/session/current")
     if (disposed) return
     if (current && typeof current.id === "string" && current.id) {
       sessionId.value = current.id
@@ -1733,6 +1665,17 @@ onUnmounted(() => {
       </template>
     </PageHeader>
 
+    <div
+      v-if="personaError"
+      role="alert"
+      class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive"
+    >
+      <span class="min-w-0 break-all">{{ personaError }}</span>
+      <Button variant="outline" size="sm" :disabled="personaLoading" @click="loadActivePersona">
+        <Icon name="refresh" />重新读取
+      </Button>
+    </div>
+
     <form
       v-if="renameOpen && sessionId"
       class="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
@@ -2004,7 +1947,7 @@ onUnmounted(() => {
             class="flex flex-wrap items-center justify-between gap-2"
           >
             <span class="min-w-0 flex-1 break-all">
-              {{ item.status === "unknown" ? "这条补充在断线前未确认是否送达：" : "有一句补充没送进去：" }}{{ item.text }}
+              {{ item.status === "unknown" ? "这条补充尚未确认是否送达：" : "有一句补充没送进去：" }}{{ item.text }}
             </span>
             <span class="flex shrink-0 items-center gap-2">
               <Button variant="outline" size="sm" @click="restoreUnsentAppend(item)">放回输入框</Button>

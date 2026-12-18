@@ -8,6 +8,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import LoginScreen from './components/layout/LoginScreen.vue'
 import AppShell from './components/layout/AppShell.vue'
 import { api, onUnauthorized } from './lib/api'
+import { ensureSessionInitialized } from './lib/session-init'
 import { applyTheme, watchSystemTheme } from './lib/theme'
 
 const gate = ref<"checking" | "login" | "ready">("checking")
@@ -19,6 +20,12 @@ let stopUnauthorized = () => {}
 async function loadStatus() {
   try {
     status.value = await api("/api/status")
+    // 首次初始化统一处理旧版 whaleSession 的 legacyId，先于各视图读取 /api/session/current。
+    try {
+      await ensureSessionInitialized()
+    } catch {
+      // 读取会话失败不阻塞控制台渲染；各视图仍可重试读取当前会话。
+    }
     gate.value = "ready"
     degraded.value = ""
   } catch (error: any) {

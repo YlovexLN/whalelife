@@ -11,6 +11,8 @@ const paging = await import(new URL("../frontend/src/lib/paging.ts", import.meta
 const storePlan = await import(new URL("../frontend/src/lib/store-plan.ts", import.meta.url).href);
 const contextFormat = await import(new URL("../frontend/src/lib/context-format.ts", import.meta.url).href);
 const templates = await import(new URL("../frontend/src/lib/provider-templates.ts", import.meta.url).href);
+const settingsSync = await import(new URL("../frontend/src/lib/settings-sync.ts", import.meta.url).href);
+const sessionInit = await import(new URL("../frontend/src/lib/legacy-session.ts", import.meta.url).href);
 
 const image = (id: string) => ({ id, name: id + ".png", mimeType: "image/png", size: 4, dataUrl: "data:image/png;base64,AA==", base64: "AA==" });
 
@@ -222,3 +224,65 @@ test("补充消息按会话持久化：断线/重载转待确认，历史落库�
   const reconciled = drafts.reconcilePendingNudges(stillHasA, "A", new Set(["nudge_1234567890ab"]));
   assert.deepEqual(reconciled.map((item: any) => item.messageId), ["nudge_abcdef123456"]);
 });
+
+test("待确认附件沿用旧控制台的共用格式：图片只存一份 dataUrl，单条旧记录也能读回", () => {
+  const legacy = JSON.stringify({
+    A: {
+      text: "旧版配文",
+      images: [{ mimeType: "image/png", dataUrl: "data:image/png;base64,AA==" }],
+      at: 100,
+      clientId: null,
+    },
+  });
+  const parsed = drafts.parsePendingRounds(legacy);
+  assert.equal(parsed.A.length, 1);
+  assert.equal(parsed.A[0].text, "旧版配文");
+  assert.equal(parsed.A[0].clientId, "");
+  assert.equal(parsed.A[0].images[0].dataUrl, "data:image/png;base64,AA==");
+  assert.equal(parsed.A[0].images[0].base64, "AA==");
+  const serialized = drafts.serializePendingRounds(parsed);
+  assert.doesNotMatch(serialized, /"base64"/);
+  const raw = JSON.parse(serialized);
+  assert.equal(raw.A[0].images[0].dataUrl, "data:image/png;base64,AA==");
+  assert.equal(raw.A[0].images[0].mimeType, "image/png");
+  assert.equal(raw.A[0].clientId, null);
+  // 旧控制台读得懂：text 是字符串，images 每项都有 dataUrl 与 mimeType。
+  assert.equal(typeof raw.A[0].text, "string");
+  assert.ok(raw.A[0].images.every((item: any) => typeof item.dataUrl === "string" && typeof item.mimeType === "string"));
+  // 往返后内容不丢。
+  const round = drafts.parsePendingRounds(serialized);
+  assert.equal(round.A[0].images[0].dataUrl, parsed.A[0].images[0].dataUrl);
+  // 合并上一版专用 key 的记录：同 clientId 去重，新条目追加。
+  const merged = drafts.mergePendingRounds(parsed, {
+    A: [
+      { clientId: "", text: "旧版配文", at: 100, images: parsed.A[0].images },
+      { clientId: "web_round2", text: "另一条", at: 200, images: [image("m2")] },
+    ],
+  });
+  assert.equal(merged.A.length, 2);
+  assert.equal(merged.A[1].clientId, "web_round2");
+});
+
+test("设置草稿比较：未改动的分区可整体刷新，草稿被别窗口改动时判为冲突", () => {
+  const base = settingsSync.networkDraftFrom({ enabled: false, url: " ", no_proxy: "localhost", download_mode: "github", mirror_url: "" });
+  assert.equal(base.download_mode, "github");
+  const unknownMode = settingsSync.networkDraftFrom({ download_mode: "nope" });
+  assert.equal(unknownMode.download_mode, "multi");
+  assert.equal(settingsSync.sameNetworkDraft(base, { ...base, url: "", no_proxy: " localhost " }), true);
+  assert.equal(settingsSync.sameNetworkDraft(base, { ...base, download_mode: "multi" }), false);
+  const access = { lanEnabled: false, address: "192.168.2.13", interfaces: [{ address: "192.168.2.13" }] };
+  assert.equal(settingsSync.sameAccessSettings(access, { ...access, lanEnabled: true }), false);
+  assert.equal(settingsSync.sameAccessSettings(access, { ...access }), true);
+  const unavailable = settingsSync.accessSettingsState({ lanEnabled: true, address: "10.0.0.1", interfaces: [] });
+  assert.equal(unavailable.address, "");
+  assert.equal(unavailable.lanEnabled, true);
+});
+
+test("首次会话迁移只接受合法的 whaleSession，无效值不交给主干", () => {
+  const store = (value: string | null) => ({ getItem: () => value });
+  assert.equal(sessionInit.readLegacySessionId(store("web_abc_123")), "web_abc_123");
+  assert.equal(sessionInit.readLegacySessionId(store("bad id with space")), "");
+  assert.equal(sessionInit.readLegacySessionId(store(null)), "");
+  assert.equal(sessionInit.readLegacySessionId(null), "");
+});
+

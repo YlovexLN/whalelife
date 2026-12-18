@@ -53,7 +53,7 @@ onUnmounted(() => stopRouter())
         <BindingsView v-else-if="route.id === 'bindings'" :status="status" @refresh="emit('refresh')" />
         <PersonasView v-else-if="route.id === 'personas'" @refresh="emit('refresh')" />
         <MemoryView v-else-if="route.id === 'memory'" />
-        <ChatView v-else-if="route.id === 'chat'" />
+        <ChatView v-else-if="route.id === 'chat'" :status="status" />
         <PluginsView v-else-if="route.id === 'plugins'" :status="status" @refresh="emit('refresh')" />
         <LogsView v-else-if="route.id === 'logs'" />
         <PluginStoreView v-else-if="route.id === 'store'" @refresh="emit('refresh')" />

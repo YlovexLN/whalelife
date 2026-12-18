@@ -21,6 +21,7 @@ import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
 import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
+import { accessSettingsState, networkDraftFrom, sameAccessSettings, sameNetworkDraft } from '@/lib/settings-sync'
 import { cn } from '@/lib/utils'
 
 const emit = defineEmits<{ (event: 'refresh'): void }>()
@@ -172,6 +173,7 @@ const hostResultLine = computed(() => {
 
 // 安装返回 202 后宿主会经历 preparing / restarting；继续读取进度，直到回到 idle 或超时。
 let hostPollTimer: ReturnType<typeof setTimeout> | undefined
+const HOST_POLL_TIMEOUT_MS = 5 * 60 * 1000
 let hostPollDeadline = 0
 
 function stopHostPoll() {
@@ -195,7 +197,7 @@ function scheduleHostPoll() {
 // 终态（idle）时清掉「正在准备重启」这类过程提示，避免与失败/完成结果同时出现。
 function reconcileHostNotice(data: HostUpdateView | null) {
   if (!data || data.phase !== 'idle') return
-  if (hostNotice.value && /正在准备重启|正在安装|更新流程/.test(hostNotice.value)) hostNotice.value = ''
+  if (hostNotice.value && /正在准备重启|正在安装|更新流程|更新进度核对超时/.test(hostNotice.value)) hostNotice.value = ''
 }
 
 async function loadHostUpdate() {
@@ -205,6 +207,8 @@ async function loadHostUpdate() {
     const data = await api<HostUpdateView>('/api/host-update')
     hostUpdate.value = data
     reconcileHostNotice(data)
+    // 进页或手动刷新时发现更新仍在进行：重新开始一轮轮询窗口，而不是沿用已过期的 deadline。
+    if (data.phase !== 'idle' && Date.now() > hostPollDeadline) hostPollDeadline = Date.now() + HOST_POLL_TIMEOUT_MS
     scheduleHostPoll()
   } catch (caught: any) {
     hostError.value = String(caught?.message ?? '无法读取本体版本信息')
@@ -259,7 +263,7 @@ async function submitHostApply() {
     hostConfirm.value = false
     if (data.phase && data.phase !== 'idle') {
       hostNotice.value = '已确认安装 v' + version + '，宿主正在准备重启。'
-      hostPollDeadline = Date.now() + 5 * 60 * 1000
+      hostPollDeadline = Date.now() + HOST_POLL_TIMEOUT_MS
       scheduleHostPoll()
     } else {
       hostNotice.value = ''
@@ -292,18 +296,15 @@ const accessError = ref('')
 const accessNotice = ref('')
 const passwordChanged = ref(false)
 const removePasswordConfirm = ref(false)
+const accessConflict = ref(false)
 
 function accessInterfaceList(data: ConsoleAccessView | null) {
   return data && Array.isArray(data.interfaces) ? data.interfaces : []
 }
 
 function applyAccessDraft(data: ConsoleAccessView) {
-  const known = accessInterfaceList(data).some((item) => item.address === data.address)
-  accessDraft.value = {
-    lanEnabled: data.lanEnabled === true,
-    address: data.address && known ? data.address : '',
-    password: '',
-  }
+  const state = accessSettingsState(data)
+  accessDraft.value = { lanEnabled: state.lanEnabled, address: state.address, password: '' }
 }
 
 const accessInterfaces = computed(() => accessInterfaceList(access.value))
@@ -346,6 +347,7 @@ async function loadAccess() {
     const data = await api<ConsoleAccessView>('/api/console/access')
     access.value = data
     applyAccessDraft(data)
+    accessConflict.value = false
     passwordChanged.value = false
   } catch (caught: any) {
     accessError.value = String(caught?.message ?? '无法读取控制台访问设置')
@@ -353,21 +355,36 @@ async function loadAccess() {
     accessLoading.value = false
   }
 }
-
 // 访问设置、启动设置、网络设置与缓存诊断共享同一份配置文件 revision：
-// 任意一个分区写入成功后，静默刷新其他已加载分区的 revision（保留未提交草稿），避免连续跨区保存触发 409。
+// 任意分区写入成功后，静默刷新其他已加载分区：
+// - 没有未保存草稿：整体载入最新设置并同步 revision；
+// - 有草稿且该分区设置未变化：只更新基线快照与 revision，保留草稿；
+// - 有草稿且该分区已被其他窗口修改：保留草稿并标记冲突，暂停保存直到用户载入最新设置。
 async function syncSharedRevisions(source: 'access' | 'startup' | 'network' | 'cache') {
   const tasks: Promise<unknown>[] = []
   if (source !== 'access') {
     tasks.push(
       api<ConsoleAccessView>('/api/console/access')
         .then((fresh) => {
-          if (!access.value) {
+          if (!access.value || !accessDirty.value) {
             access.value = fresh
             applyAccessDraft(fresh)
-          } else {
-            access.value = fresh
+            accessConflict.value = false
+            return
           }
+          if (sameAccessSettings(access.value, fresh)) {
+            access.value = fresh
+            return
+          }
+          const freshState = accessSettingsState(fresh)
+          if (accessDraft.value.lanEnabled === freshState.lanEnabled && accessDraft.value.address === freshState.address) {
+            access.value = fresh
+            applyAccessDraft(fresh)
+            accessConflict.value = false
+            return
+          }
+          access.value = fresh
+          accessConflict.value = true
         })
         .catch(() => {}),
     )
@@ -376,12 +393,48 @@ async function syncSharedRevisions(source: 'access' | 'startup' | 'network' | 'c
     tasks.push(
       api<NetworkView>('/api/network')
         .then((fresh) => {
-          if (!network.value) {
+          if (!network.value || !networkDirty.value) {
             network.value = fresh
             applyNetworkDraft(fresh)
-          } else {
-            network.value = { ...network.value, revision: fresh.revision }
+            networkConflict.value = false
+            return
           }
+          if (sameNetworkDraft(networkDraftFrom(network.value.settings), networkDraftFrom(fresh.settings))) {
+            network.value = fresh
+            return
+          }
+          if (sameNetworkDraft(netDraft.value, networkDraftFrom(fresh.settings))) {
+            network.value = fresh
+            applyNetworkDraft(fresh)
+            networkConflict.value = false
+            return
+          }
+          network.value = fresh
+          networkConflict.value = true
+        })
+        .catch(() => {}),
+    )
+  }
+  if (source !== 'startup') {
+    tasks.push(
+      api<{ openBrowserOnStart?: boolean }>('/api/model-config')
+        .then((data) => {
+          const value = data?.openBrowserOnStart !== false
+          if (startup.value === null || !startupDirty.value) {
+            startup.value = value
+            startupDraft.value = value
+            startupConflict.value = false
+            return
+          }
+          if (value === startup.value) return
+          if (startupDraft.value === value) {
+            startup.value = value
+            startupDraft.value = value
+            startupConflict.value = false
+            return
+          }
+          startup.value = value
+          startupConflict.value = true
         })
         .catch(() => {}),
     )
@@ -404,6 +457,10 @@ async function syncSharedRevisions(source: 'access' | 'startup' | 'network' | 'c
 async function saveAccess() {
   const current = access.value
   if (!current || accessSaving.value) return
+  if (accessConflict.value) {
+    accessError.value = '其它窗口已修改控制台访问设置，请先载入最新设置再保存。'
+    return
+  }
   accessSaving.value = true
   accessError.value = ''
   accessNotice.value = ''
@@ -418,6 +475,7 @@ async function saveAccess() {
     const changed = data.passwordChanged === true
     access.value = data
     applyAccessDraft(data)
+    accessConflict.value = false
     passwordChanged.value = changed
     accessNotice.value = changed ? '' : '控制台访问设置已保存。'
     emit('refresh')
@@ -433,6 +491,10 @@ async function saveAccess() {
 async function removeAccessPassword() {
   const current = access.value
   if (!current || accessSaving.value) return
+  if (accessConflict.value) {
+    accessError.value = '其它窗口已修改控制台访问设置，请先载入最新设置再保存。'
+    return
+  }
   accessSaving.value = true
   accessError.value = ''
   accessNotice.value = ''
@@ -463,6 +525,7 @@ const startupLoading = ref(false)
 const startupSaving = ref(false)
 const startupError = ref('')
 const startupNotice = ref('')
+const startupConflict = ref(false)
 const startupDirty = computed(() => startup.value !== null && startupDraft.value !== startup.value)
 
 async function loadStartup() {
@@ -473,6 +536,7 @@ async function loadStartup() {
     const value = data?.openBrowserOnStart !== false
     startup.value = value
     startupDraft.value = value
+    startupConflict.value = false
   } catch (caught: any) {
     startupError.value = String(caught?.message ?? '无法读取启动设置')
   } finally {
@@ -482,6 +546,10 @@ async function loadStartup() {
 
 async function saveStartup() {
   if (startupLoading.value || startupSaving.value || startup.value === null) return
+  if (startupConflict.value) {
+    startupError.value = '其它窗口已修改启动设置，请先载入最新设置再保存。'
+    return
+  }
   startupSaving.value = true
   startupError.value = ''
   startupNotice.value = ''
@@ -492,6 +560,7 @@ async function saveStartup() {
     const value = typeof data?.openBrowserOnStart === 'boolean' ? data.openBrowserOnStart : startupDraft.value
     startup.value = value
     startupDraft.value = value
+    startupConflict.value = false
     startupNotice.value = '启动设置已保存，将在下次启动 WhaleLife 时生效。'
     // 这次写入会推进配置版本；同步其他分区的版本号，避免紧接着保存访问或网络设置时被判为冲突。
     await syncSharedRevisions('startup')
@@ -514,6 +583,7 @@ const networkSaving = ref(false)
 const proxyTesting = ref(false)
 const networkError = ref('')
 const networkNotice = ref('')
+const networkConflict = ref(false)
 const testResult = ref<NetworkTestResult | null>(null)
 
 const downloadModeOptions = [
@@ -542,18 +612,12 @@ function downloadModeHelp(mode: string) {
 }
 
 function applyNetworkDraft(data: NetworkView) {
-  const settings = data.settings
-  const mode = typeof settings?.download_mode === 'string' && downloadModeSet.has(settings.download_mode)
-    ? settings.download_mode
-    : 'multi'
-  netDraft.value = {
-    enabled: settings?.enabled === true,
-    url: typeof settings?.url === 'string' ? settings.url : '',
-    no_proxy: typeof settings?.no_proxy === 'string' ? settings.no_proxy : '',
-    download_mode: mode,
-    mirror_url: typeof settings?.mirror_url === 'string' ? settings.mirror_url : '',
-  }
+  netDraft.value = networkDraftFrom(data.settings)
 }
+
+const networkDirty = computed(() =>
+  !!network.value && !sameNetworkDraft(networkDraftFrom(network.value.settings), netDraft.value),
+)
 
 const networkProxyBadge = computed(() =>
   network.value?.effective?.enabled
@@ -595,6 +659,7 @@ async function loadNetwork() {
     const data = await api<NetworkView>('/api/network')
     network.value = data
     applyNetworkDraft(data)
+    networkConflict.value = false
     testResult.value = null
   } catch (caught: any) {
     networkError.value = String(caught?.message ?? '无法读取网络设置')
@@ -606,6 +671,10 @@ async function loadNetwork() {
 async function saveNetwork() {
   const current = network.value
   if (!current || networkSaving.value) return
+  if (networkConflict.value) {
+    networkError.value = '其它窗口已修改网络设置，请先载入最新设置再保存。'
+    return
+  }
   networkSaving.value = true
   networkError.value = ''
   networkNotice.value = ''
@@ -625,6 +694,7 @@ async function saveNetwork() {
     const data = await post<NetworkView>('/api/network', payload)
     network.value = data
     applyNetworkDraft(data)
+    networkConflict.value = false
     testResult.value = null
     networkNotice.value = '网络设置已保存。'
     void syncSharedRevisions('network')
@@ -1026,8 +1096,8 @@ async function submitDiagApply() {
 // ---------- 分区错误标记与刷新 ----------
 const tabHasError = computed<Record<SettingsTab, boolean>>(() => ({
   update: Boolean(hostError.value || hostUpdate.value?.error),
-  access: Boolean(accessError.value || startupError.value),
-  network: Boolean(networkError.value),
+  access: Boolean(accessError.value || startupError.value || accessConflict.value || startupConflict.value),
+  network: Boolean(networkError.value || networkConflict.value),
   cache: Boolean(modelsError.value || diagError.value || diagActionError.value),
 }))
 
@@ -1215,6 +1285,12 @@ onUnmounted(() => {
             控制台访问设置已保存；密码已修改或移除，所有已登录会话已注销，请重新登录。
           </Alert>
           <Alert v-if="accessNotice" tone="success">{{ accessNotice }}</Alert>
+          <div v-if="accessConflict" class="flex flex-wrap items-center gap-2">
+            <Alert tone="warning" role="alert" class="min-w-0 flex-1">
+              其它窗口已修改「控制台访问」设置；当前未保存的草稿仍保留，保存已暂停。请先载入最新设置，再重新修改。
+            </Alert>
+            <Button variant="outline" size="sm" @click="loadAccess"><Icon name="refresh" />载入最新设置</Button>
+          </div>
           <Alert v-if="access && access.warning" tone="warning" class="break-all">{{ access.warning }}</Alert>
           <p v-if="accessLoading && !access" class="text-xs text-muted-foreground">正在读取控制台访问设置…</p>
           <template v-else-if="access">
@@ -1311,7 +1387,7 @@ onUnmounted(() => {
           <Button variant="ghost" size="sm" :disabled="accessLoading || accessSaving" @click="loadAccess">
             <Icon name="refresh" />重新读取
           </Button>
-          <Button size="sm" :disabled="!access || !accessDirty || accessSaving" @click="saveAccess">
+          <Button size="sm" :disabled="!access || !accessDirty || accessSaving || accessConflict" @click="saveAccess">
             <Icon name="check" />{{ accessSaving ? '保存中…' : '保存访问设置' }}
           </Button>
         </CardFooter>
@@ -1325,6 +1401,12 @@ onUnmounted(() => {
         <CardContent class="flex flex-col gap-3">
           <Alert v-if="startupError" tone="danger" role="alert" class="break-all">{{ startupError }}</Alert>
           <Alert v-if="startupNotice" tone="success">{{ startupNotice }}</Alert>
+          <div v-if="startupConflict" class="flex flex-wrap items-center gap-2">
+            <Alert tone="warning" role="alert" class="min-w-0 flex-1">
+              其它窗口已修改启动设置；当前未保存的草稿仍保留，保存已暂停。请先载入最新设置，再重新修改。
+            </Alert>
+            <Button variant="outline" size="sm" @click="loadStartup"><Icon name="refresh" />载入最新设置</Button>
+          </div>
           <p v-if="startupLoading && startup === null" class="text-xs text-muted-foreground">正在读取启动设置…</p>
           <div
             v-else-if="startup !== null"
@@ -1342,7 +1424,7 @@ onUnmounted(() => {
           <Button variant="ghost" size="sm" :disabled="startupLoading || startupSaving" @click="loadStartup">
             <Icon name="refresh" />重新读取
           </Button>
-          <Button size="sm" :disabled="!startupDirty || startupLoading || startupSaving" @click="saveStartup">
+          <Button size="sm" :disabled="!startupDirty || startupLoading || startupSaving || startupConflict" @click="saveStartup">
             <Icon name="check" />{{ startupSaving ? '保存中…' : '保存启动设置' }}
           </Button>
         </CardFooter>
@@ -1372,6 +1454,12 @@ onUnmounted(() => {
       <CardContent class="flex flex-col gap-4">
         <Alert v-if="networkError" tone="danger" role="alert" class="break-all">{{ networkError }}</Alert>
         <Alert v-if="networkNotice" tone="success">{{ networkNotice }}</Alert>
+        <div v-if="networkConflict" class="flex flex-wrap items-center gap-2">
+          <Alert tone="warning" role="alert" class="min-w-0 flex-1">
+            其它窗口已修改网络与下载源设置；当前未保存的草稿仍保留，保存已暂停。请先载入最新设置，再重新修改。
+          </Alert>
+          <Button variant="outline" size="sm" @click="loadNetwork"><Icon name="refresh" />载入最新设置</Button>
+        </div>
         <p v-if="networkLoading && !network" class="text-xs text-muted-foreground">正在读取网络设置…</p>
         <template v-else-if="network">
           <Alert v-if="network.invalidProxy" tone="warning" role="alert">
@@ -1482,7 +1570,7 @@ onUnmounted(() => {
         >
           <Icon name="spark" />{{ proxyTesting ? '测试中…' : '测试代理' }}
         </Button>
-        <Button size="sm" :disabled="!network || networkLoading || networkSaving || proxyTesting" @click="saveNetwork">
+        <Button size="sm" :disabled="!network || networkLoading || networkSaving || proxyTesting || networkConflict" @click="saveNetwork">
           <Icon name="check" />{{ networkSaving ? '保存中…' : '保存网络设置' }}
         </Button>
       </CardFooter>
