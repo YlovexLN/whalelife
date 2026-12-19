@@ -49,11 +49,11 @@ test("待确认轮次按 clientId 去重、限制上限，并在历史落库后�
   assert.equal(overflow, state, "超出上限不再写入");
   // 历史里出现 c1、c3：对应轮次已落库，其余继续保留。
   const landed = drafts.landedExternalIds([
-    { type: "message", external_message_id: "c1" },
-    { type: "message", external_message_id: "c3" },
-    { type: "message" },
+    { type: "message", role: "user", session: "A", external_message_id: "c1" },
+    { type: "message", role: "user", session: "A", external_message_id: "c3" },
+    { type: "message", role: "user", session: "A" },
     null,
-  ]);
+  ], "A");
   assert.deepEqual([...landed], ["c1", "c3"]);
   state = drafts.reconcilePending(state, "A", landed);
   assert.deepEqual(drafts.pendingFor(state, "A").map((item: any) => item.clientId), ["c2", "c4", "c5"]);
@@ -379,3 +379,131 @@ test("补充消息历史核销只认本会话的网页用户行，不误认 QQ �
   const botMsg = { type: "message", role: "assistant", origin: { channel: "web" }, external_message_id: "web_round3" };
   assert.deepEqual([...drafts.landedExternalIds([webMsg, qqMsg, botMsg])], ["web_round1"]);
 });
+
+test("纯文字失败不生成待确认轮次，带图发送才记录", () => {
+  assert.equal(drafts.pendingRoundForSend({ clientMessageId: "web_t1", text: "纯文字", images: [] }), null);
+  assert.equal(drafts.pendingRoundForSend(null), null);
+  const recorded = drafts.pendingRoundForSend({ clientMessageId: "web_t2", text: "看图", images: [image("p1")] }, 1234);
+  assert.deepEqual(recorded, { clientId: "web_t2", text: "看图", at: 1234, images: [image("p1")] });
+  // 已降级、只存配文和 imagesDegraded 的既有记录仍可被记住与解析，保持“确实发过图片”的语义。
+  const stored = JSON.stringify({ A: [{ clientId: "web_t3", text: "只剩配文", at: 1, images: [], imagesDegraded: true }] });
+  const parsed = drafts.parsePendingRounds(stored);
+  assert.equal(parsed.A.length, 1);
+  assert.equal(parsed.A[0].text, "只剩配文");
+  assert.equal(parsed.A[0].imagesDegraded, true);
+  // 连续五条纯文字失败不占名额，之后带图发送仍可正常记录。
+  let state = {};
+  for (let i = 0; i < 5; i += 1) {
+    const entry = drafts.pendingRoundForSend({ clientMessageId: "web_pure" + i, text: "失败", images: [] });
+    if (entry) state = drafts.rememberPendingRound(state, "A", entry, 5);
+  }
+  assert.deepEqual(state, {});
+  assert.equal(drafts.pendingLimitReached(state, "A", 5), false);
+});
+
+test("恢复配文整段相等才去重，包含子串但语义不同的草稿另起一行追加", () => {
+  assert.equal(drafts.composeRestoredCaption("暂不允许发布", "允许发布"), "暂不允许发布\n允许发布");
+  assert.equal(drafts.composeRestoredCaption("", "允许发布"), "允许发布");
+  assert.equal(drafts.composeRestoredCaption("   ", "允许发布"), "允许发布");
+  assert.equal(drafts.composeRestoredCaption("允许发布", "允许发布"), "允许发布");
+  assert.equal(drafts.composeRestoredCaption("已有草稿", ""), "已有草稿");
+});
+
+test("历史核对拒绝其他会话、其他渠道与缺少 role/type 的行，兼容缺会话或渠道的旧历史", () => {
+  const base = { type: "message", role: "user", external_message_id: "web_x1" };
+  // 缺会话、缺渠道的旧历史可确认。
+  assert.deepEqual([...drafts.landedExternalIds([base])], ["web_x1"]);
+  assert.deepEqual([...drafts.landedExternalIds([base], "A")], ["web_x1"]);
+  assert.deepEqual([...drafts.landedExternalIds([{ ...base, session: "A", channel: "web", origin: { channel: "web" } }], "A")], ["web_x1"]);
+  // 明确属于其他会话的记录不得误清当前会话。
+  assert.equal(drafts.landedExternalIds([{ ...base, session: "B", origin: { channel: "web" } }], "A").size, 0);
+  // 其他渠道、缺少 role 或 type 的记录都不算确认送达。
+  assert.equal(drafts.landedExternalIds([{ ...base, origin: { channel: "qq" } }], "A").size, 0);
+  assert.equal(drafts.landedExternalIds([{ ...base, channel: "qq" }], "A").size, 0);
+  assert.equal(drafts.landedExternalIds([{ type: "message", external_message_id: "web_x1" }], "A").size, 0);
+  assert.equal(drafts.landedExternalIds([{ role: "user", external_message_id: "web_x1" }], "A").size, 0);
+  assert.equal(drafts.landedExternalIds([{ ...base, role: "assistant" }], "A").size, 0);
+  // 补充消息也只认可明确 web 来源的当前会话用户行。
+  const nudge = { type: "message", role: "user", external_message_id: "nudge_1234567890ab", origin: { channel: "web" } };
+  assert.deepEqual([...drafts.landedWebNudgeIds([nudge], "A")], ["nudge_1234567890ab"]);
+  assert.equal(drafts.landedWebNudgeIds([{ ...nudge, session: "B" }], "A").size, 0);
+});
+
+test("单次请求性能诊断：接口缓存与后端复用区分展示，缺失缓存计数时仅按接口成对计数补齐", () => {
+  const status = {
+    id: "s1",
+    name: "会话",
+    model: { name: "m", context_window: 10000 },
+    usage: { input_tokens: 3000, output_tokens: 100, used_tokens: 3100, measured_at: "2026-12-14T00:00:00Z" },
+    performance: {
+      input_tokens: 3000,
+      cached_tokens: 1000,
+      reused_tokens: 800,
+      processed_tokens: 2200,
+      prefill_ms: 120,
+      first_text_ms: 350.5,
+      total_ms: 900,
+    },
+  };
+  const meter = contextFormat.describeContextMeter(status);
+  const perf = meter.metrics.performance;
+  assert.ok(perf, "应生成性能诊断");
+  const row = (label: string) => [...perf.times, ...perf.counts].find((item: any) => item.label === label)?.value;
+  assert.equal(row("输入预处理"), "120 ms");
+  assert.equal(row("首段正文"), "350.5 ms");
+  assert.equal(row("请求总耗时"), "900 ms");
+  assert.equal(row("接口输入"), "3,000 tokens");
+  assert.equal(row("接口缓存命中"), "1,000 tokens");
+  assert.equal(row("后端实际复用"), "800 tokens");
+  assert.equal(row("后端重新处理"), "2,200 tokens");
+  assert.match(meter.tooltip, /最近一次请求的性能诊断/);
+  assert.match(meter.tooltip, /后端实际复用 800 tokens/);
+  assert.match(meter.tooltip, /接口缓存命中 1,000 tokens/);
+  assert.match(meter.tooltip, /输入预处理 120 ms/);
+  assert.match(meter.tooltip, /首段正文 350\.5 ms/);
+  assert.match(meter.tooltip, /请求总耗时 900 ms/);
+  // usage.cache 缺失时，仅当接口 input/cached 成对有效且与 usage.input_tokens 相等才补齐缓存显示；不复用后端复用值。
+  assert.match(meter.metrics.cacheDetail, /命中 1,000 tokens/);
+  assert.match(meter.metrics.cacheDetail, /未命中 2,000 tokens/);
+  // 后端复用与接口缓存命中不混：缺接口缓存计数时不会把 reused_tokens 当缓存命中。
+  const noApiCache = contextFormat.describeContextMeter({
+    ...status,
+    performance: { input_tokens: 3000, cached_tokens: undefined, reused_tokens: 800, processed_tokens: 2200 },
+  });
+  assert.doesNotMatch(noApiCache.metrics.cacheDetail, /命中 800/);
+  assert.match(noApiCache.tooltip, /接口缓存命中 未报告/);
+  assert.match(noApiCache.tooltip, /后端实际复用 800 tokens/);
+  // 没有 performance 时不展示诊断段。
+  const plain = contextFormat.describeContextMeter({ ...status, performance: null });
+  assert.equal(plain.metrics.performance, null);
+  assert.doesNotMatch(plain.tooltip, /性能诊断/);
+});
+
+test("人格导入导出纯逻辑：方向能力、草稿校验、文件编码与结果解码", async () => {
+  const transfer = await import(new URL("../frontend/src/lib/persona-transfer.ts", import.meta.url).href);
+  const plugins = [
+    { id: "a", name: "A", instance: "i1", canImport: true, canExport: true },
+    { id: "b", name: "B", instance: "i2", canImport: true, canExport: false },
+    { id: "c", name: "C", instance: "i3", canImport: false, canExport: true },
+  ];
+  assert.deepEqual(transfer.availableTransferDirections(plugins), ["import", "export"]);
+  assert.deepEqual(transfer.pluginsForDirection(plugins, "import").map((p: any) => p.id), ["a", "b"]);
+  assert.deepEqual(transfer.pluginsForDirection(plugins, "export").map((p: any) => p.id), ["a", "c"]);
+  assert.deepEqual(transfer.availableTransferDirections([{ ...plugins[2] }]), ["export"]);
+  assert.equal(transfer.validateImportDraft("", "prompt", []), "请填写名称和提示词。");
+  assert.equal(transfer.validateImportDraft("新人格", "   ", []), "请填写名称和提示词。");
+  assert.equal(transfer.validateImportDraft("新人格", "a".repeat(32769), []), "请填写名称和提示词。提示词不能超过 32 KiB。");
+  assert.equal(transfer.validateImportDraft("重复", "prompt", ["重复"]), "已有人格使用这个名称，请换一个。");
+  assert.equal(transfer.validateImportDraft("新人格", "prompt", ["别人格"]), "");
+  const file = { name: "persona.json", size: 3, arrayBuffer: async () => new Uint8Array([65, 66, 67]).buffer };
+  const encoded = await transfer.encodeTransferFile(file);
+  assert.equal(encoded.filename, "persona.json");
+  assert.equal(encoded.data, "QUJD");
+  await assert.rejects(() => transfer.encodeTransferFile({ name: "x", size: 0, arrayBuffer: async () => new ArrayBuffer(0) }));
+  await assert.rejects(() => transfer.encodeTransferFile({ name: "x", size: 4 * 1024 * 1024 + 1, arrayBuffer: async () => new ArrayBuffer(1) }));
+  const decoded = transfer.decodeTransferDownload({ filename: "dir/out.json", data: "QUJD" });
+  assert.equal(decoded.filename, "out.json");
+  assert.deepEqual([...decoded.bytes], [65, 66, 67]);
+  assert.throws(() => transfer.decodeTransferDownload({ filename: "x" }));
+});
+

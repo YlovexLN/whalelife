@@ -14,6 +14,7 @@ import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import {
   clearPendingRound as clearPendingEntry,
+  composeRestoredCaption,
   landedExternalIds,
   landedWebNudgeIds,
   markSendingNudgesUnknown,
@@ -22,6 +23,7 @@ import {
   parsePendingNudges,
   parsePendingRounds,
   pendingLimitReached,
+  pendingRoundForSend,
   persistPendingRounds,
   PENDING_LEGACY_NEW_KEY,
   PENDING_SHARED_KEY,
@@ -267,13 +269,9 @@ if (firstPendingMount && legacyNewPendingKeyPresent && Object.values(legacyNewPe
 }
 
 function rememberPendingRound(pending: PendingSend | null) {
-  if (!pending) return
-  const entry: PendingRound = {
-    clientId: pending.clientMessageId,
-    text: pending.text,
-    at: Date.now(),
-    images: pending.images.slice(),
-  }
+  // 只有确实带图发送的轮次才进入待确认附件；纯文字失败直接回填输入框或保留气泡即可，不占附件名额。
+  const entry = pendingRoundForSend(pending)
+  if (!pending || !entry) return
   if (pendingLimitReached(pendingRounds.value, pending.sessionId, PENDING_PER_SESSION, pending.clientMessageId)) {
     turnError.value = "已有 " + PENDING_PER_SESSION + " 轮附件待确认，请先恢复或丢弃其中一轮再发送图片"
     return
@@ -305,8 +303,8 @@ function restorePendingRound(entry: PendingRound) {
     return
   }
   if (entry.text) {
-    if (!composer.value.trim()) composer.value = entry.text
-    else if (!composer.value.includes(entry.text)) composer.value = composer.value + "\n" + entry.text
+    // 与旧版一致：整段相等才去重；已经包含原配文但内容不同（如「暂不允许发布」）时另起一行追加。
+    composer.value = composeRestoredCaption(composer.value, entry.text)
   }
   removePendingEntry(entry)
 }
@@ -500,11 +498,11 @@ function applyHistoryPage(page: HistoryPage, older: boolean) {
   const end = Number.isFinite(Number(page.end)) ? Number(page.end) : 0
   const total = Number.isFinite(Number(page.total)) ? Number(page.total) : rows.length
   const hasMore = page.hasMore === true
-  const landed = landedExternalIds(page.items)
-  const landedNudges = landedWebNudgeIds(page.items)
   // 无论首页还是向前翻页，都按本会话历史核销已落库的待确认轮次与待确认补充。
-  // 补充消息只认本会话的网页用户行，避免 QQ/助手消息的 ID 碰撞误清待确认提示。
+  // 只认当前会话的网页用户消息行（拒绝其他会话、QQ/助手及缺 role/type 的行），避免 ID 碰撞误清。
   const sid = sessionId.value
+  const landed = landedExternalIds(page.items, sid || undefined)
+  const landedNudges = landedWebNudgeIds(page.items, sid || undefined)
   if (sid) {
     const next = reconcilePending(pendingRounds.value, sid, landed)
     if (next !== pendingRounds.value) {
@@ -1068,7 +1066,7 @@ function failTurn(data: any) {
     turnError.value = message
     return
   }
-  // 无论是否已落库，先把这一轮的图片与配文记成待确认；历史里出现后会自动清掉。
+  // 只有带图的发送才记入待确认附件（纯文字失败走输入框回填或保留气泡）；历史里出现后自动清掉。
   rememberPendingRound(pending)
   const current = stream.value
   if (data.entered === true) {
@@ -1083,7 +1081,7 @@ function failTurn(data: any) {
         ...(thoughts ? { reasoning: thoughts } : {}),
       })
     }
-    turnError.value = message + " 这条消息已经写入会话历史，不会退回输入框，请不要重复发送。"
+    turnError.value = message + " 这条消息已交给会话处理，但尚未确认是否写入会话历史；原文不会退回输入框，请先核对历史，不要重复发送。"
   } else {
     // 确认真没发出去：撤掉乐观上屏的气泡，把原文放回输入区；图片留在待确认区点「恢复」取回。
     messages.value = messages.value.filter((item) => item.key !== pending.clientMessageId)

@@ -317,6 +317,34 @@ export function rememberPendingRound(
   return { ...state, [session]: next }
 }
 
+/**
+ * 失败/断线的普通发送是否生成待确认轮次：只有确实带图发送的轮次才记录，
+ * 纯文字失败不进入待确认附件、也不占名额（对齐旧版 core/ui/app.js rememberPendingAttachments）。
+ */
+export function pendingRoundForSend(
+  pending: { clientMessageId: string; text: string; images: DraftImage[] } | null | undefined,
+  now = Date.now(),
+): PendingRound | null {
+  if (!pending || !pending.images.length) return null
+  return {
+    clientId: pending.clientMessageId,
+    text: pending.text,
+    at: now,
+    images: pending.images.slice(),
+  }
+}
+
+/**
+ * 恢复待确认配文到输入框：与旧版一致，只有输入框整段等于原配文才不重复追加；
+ * 已含相同子串但整段不同（例如「暂不允许发布」与「允许发布」）时另起一行追加，避免丢原意。
+ */
+export function composeRestoredCaption(current: string, caption: string): string {
+  if (!caption) return current
+  if (!current.trim()) return caption
+  if (current === caption) return current
+  return current + '\n' + caption
+}
+
 export function clearPendingRound(state: PendingRounds, session: string, clientId?: string): PendingRounds {
   const list = state[session]
   if (!list) return state
@@ -327,8 +355,14 @@ export function clearPendingRound(state: PendingRounds, session: string, clientI
   return copy
 }
 
-/** 历史里出现了这些用户行的 external_message_id：对应待确认图文轮次已落库，可以从待确认区移除。 */
-export function landedExternalIds(items: unknown): Set<string> {
+/**
+ * 历史里可确认「当前会话网页用户消息已落库」的 external_message_id 集合（用于清除待确认图文轮次）。
+ * 对齐主干 core/ui/app.js 的 reconcilePendingAttachments：
+ * - 必须是 type === 'message' 且 role === 'user' 的完整消息行（缺 type/role 不确认）；
+ * - 明确标注的 session 必须与当前会话一致，明确标注的 channel / origin.channel 必须是 'web'；
+ * - 缺少 session 或渠道标记的旧历史仍可确认。
+ */
+export function landedExternalIds(items: unknown, session?: string): Set<string> {
   const landed = new Set<string>()
   if (!Array.isArray(items)) return landed
   for (const item of items) {
@@ -336,19 +370,19 @@ export function landedExternalIds(items: unknown): Set<string> {
     const row = item as {
       type?: unknown
       role?: unknown
+      session?: unknown
       channel?: unknown
       origin?: { channel?: unknown } | null
       external_message_id?: unknown
     }
-    if (row.type !== undefined && row.type !== 'message') continue
-    if (row.role !== undefined && row.role !== 'user') continue
+    if (row.type !== 'message' || row.role !== 'user') continue
+    if (typeof row.external_message_id !== 'string' || !row.external_message_id) continue
+    if (session !== undefined && row.session != null && row.session !== session) continue
     const originChannel = row.origin && typeof row.origin === 'object' ? row.origin.channel : undefined
     const channel = row.channel
-    if (originChannel != null && channel != null && originChannel !== channel) continue
-    const resolvedChannel = originChannel ?? channel
-    if (resolvedChannel !== undefined && resolvedChannel !== 'web') continue
-    const value = row.external_message_id
-    if (typeof value === 'string' && value) landed.add(value)
+    if (channel != null && channel !== 'web') continue
+    if (originChannel != null && originChannel !== 'web') continue
+    landed.add(row.external_message_id)
   }
   return landed
 }
@@ -358,7 +392,7 @@ export function landedExternalIds(items: unknown): Set<string> {
  * 只认 type === 'message'、role === 'user' 且有效渠道明确为 'web' 的行（对齐 core/ui/app.js isNudgeRow）。
  * 若 origin.channel 与 channel 冲突、或来源是 QQ/助手行，绝不能用来核销网页补充。
  */
-export function landedWebNudgeIds(items: unknown): Set<string> {
+export function landedWebNudgeIds(items: unknown, session?: string): Set<string> {
   const landed = new Set<string>()
   if (!Array.isArray(items)) return landed
   for (const item of items) {
@@ -366,11 +400,13 @@ export function landedWebNudgeIds(items: unknown): Set<string> {
     const row = item as {
       type?: unknown
       role?: unknown
+      session?: unknown
       channel?: unknown
       origin?: { channel?: unknown } | null
       external_message_id?: unknown
     }
     if (row.type !== 'message' || row.role !== 'user') continue
+    if (session !== undefined && row.session != null && row.session !== session) continue
     const originChannel = row.origin && typeof row.origin === 'object' ? row.origin.channel : undefined
     const channel = row.channel
     if (originChannel != null && channel != null && originChannel !== channel) continue

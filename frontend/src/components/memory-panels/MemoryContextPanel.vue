@@ -284,6 +284,24 @@ async function retryDiary() {
             {{ meter.metrics.cacheDetail }} {{ meter.metrics.costDetail }}
           </p>
           <p class="text-[11px] leading-relaxed text-muted-foreground">{{ meter.metrics.scopeNote }}</p>
+          <details v-if="meter.metrics.performance" class="text-[11px] leading-relaxed text-muted-foreground">
+            <summary class="cursor-pointer select-none font-medium text-foreground">最近一次请求的性能诊断</summary>
+            <div class="mt-2 flex flex-col gap-2">
+              <dl class="grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-3">
+                <div v-for="row in meter.metrics.performance.times" :key="row.label" class="flex items-baseline justify-between gap-2">
+                  <dt>{{ row.label }}</dt>
+                  <dd class="tabular-nums text-foreground">{{ row.value }}</dd>
+                </div>
+              </dl>
+              <dl class="grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2">
+                <div v-for="row in meter.metrics.performance.counts" :key="row.label" class="flex items-baseline justify-between gap-2">
+                  <dt>{{ row.label }}</dt>
+                  <dd class="tabular-nums text-foreground">{{ row.value }}</dd>
+                </div>
+              </dl>
+              <p v-for="(note, index) in meter.metrics.performance.notes" :key="index">{{ note }}</p>
+            </div>
+          </details>
         </div>
 
         <!-- 上下文与日记策略表单 -->

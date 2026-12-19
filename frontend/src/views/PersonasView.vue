@@ -4,7 +4,7 @@
   Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 -->
 <script setup vapor lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -21,6 +21,19 @@ import Select from '@/components/ui/Select.vue'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import { navigate } from '@/lib/router'
+import {
+  availableTransferDirections,
+  checkPersonaExportable,
+  decodeTransferDownload,
+  encodeTransferFile,
+  markPersonaEditing,
+  personaTransferTab,
+  pluginsForDirection,
+  triggerDownload,
+  validateImportDraft,
+  type TransferPlugin,
+  type TransferRecord,
+} from '@/lib/persona-transfer'
 
 const emit = defineEmits<{ (event: 'refresh'): void }>()
 
@@ -269,6 +282,362 @@ async function createPersona() {
   }
 }
 
+// ---- 人格导入 / 导出：由主干 /api/persona/transfer 按次授权，每次确认都重新请求用户点击「仅允许本次」 ----
+const transferOpen = ref(false)
+const transferLoading = ref(false)
+const transferBusy = ref(false)
+const transferConfirming = ref(false)
+const transferStep = ref<'choose' | 'edit' | 'review'>('choose')
+const transferDirection = ref<'import' | 'export'>('import')
+const transferPlugins = ref<TransferPlugin[]>([])
+const transferRecords = ref<TransferRecord[]>([])
+const transferPluginId = ref('')
+const transferPersonaId = ref('')
+const transferExportName = ref(true)
+const transferExportPrompt = ref(false)
+const transferFileName = ref('')
+const transferImportName = ref('')
+const transferImportPrompt = ref('')
+const transferReviewName = ref('')
+const transferReviewPrompt = ref('')
+const transferReviewExporting = ref(false)
+const transferExportSelection = ref<{ id: string; fields: string[] } | null>(null)
+const transferError = ref('')
+
+let transferTicket = ''
+let transferDeadline = 0
+let transferTimer: ReturnType<typeof setTimeout> | undefined
+let transferFile: File | null = null
+let heldEditPersonaId = ''
+
+const transferDirections = computed(() => availableTransferDirections(transferPlugins.value))
+const transferPluginsForView = computed(() => pluginsForDirection(transferPlugins.value, transferDirection.value))
+const transferSelectedPlugin = computed(
+  () => transferPluginsForView.value.find((plugin) => plugin.id === transferPluginId.value) ?? null,
+)
+const transferHeading = computed(() => {
+  if (transferStep.value === 'edit') return '预览并编辑'
+  if (transferStep.value === 'review') return transferReviewExporting.value ? '确认导出' : '确认创建新人格'
+  return '人格导入与导出'
+})
+const transferNextLabel = computed(() => {
+  if (transferStep.value === 'edit') return '核对内容'
+  if (transferStep.value === 'review') return transferReviewExporting.value ? '仅允许本次' : '确认创建'
+  return transferDirection.value === 'export' ? '预览导出' : '解析文件'
+})
+const transferReviewShowsName = computed(
+  () => !transferReviewExporting.value || (transferExportSelection.value?.fields.includes('name') ?? true),
+)
+const transferReviewNameMode = computed(() => (transferReviewShowsName.value ? '人格名称' : '来源人格（名称不导出）'))
+const transferReviewShowPrompt = computed(() =>
+  transferReviewExporting.value ? (transferExportSelection.value?.fields.includes('prompt') ?? false) : true,
+)
+const transferReviewNote = computed(() =>
+  transferReviewExporting.value
+    ? '插件仅获得本次选中的资料，可能保存副本。交付后无法收回。'
+    : '只创建一个新人格，使用默认权限。不会覆盖或切换人格，也不会导入模型、记忆和聊天记录。',
+)
+
+function clearTransferTimer() {
+  if (transferTimer !== undefined) clearTimeout(transferTimer)
+  transferTimer = undefined
+}
+
+function cancelTransferTicket() {
+  const id = transferTicket
+  transferTicket = ''
+  clearTransferTimer()
+  if (id) {
+    void post('/api/persona/transfer', { tab: personaTransferTab, action: 'cancel', ticket: id }).catch(() => {})
+  }
+}
+
+function syncTransferSelection() {
+  const list = transferPluginsForView.value
+  if (!list.some((plugin) => plugin.id === transferPluginId.value)) transferPluginId.value = list[0]?.id ?? ''
+  if (!personas.value.some((persona) => persona.id === transferPersonaId.value)) {
+    transferPersonaId.value = selectedId.value || personas.value[0]?.id || ''
+  }
+}
+
+function dismissTransfer() {
+  if (transferConfirming.value) return
+  cancelTransferTicket()
+  transferOpen.value = false
+  transferStep.value = 'choose'
+  transferError.value = ''
+  transferFile = null
+  transferFileName.value = ''
+  transferExportSelection.value = null
+  window.removeEventListener('hashchange', dismissTransfer)
+  window.removeEventListener('pagehide', dismissTransfer)
+}
+
+function failTransfer(message: string) {
+  cancelTransferTicket()
+  transferError.value = message
+  transferStep.value = 'choose'
+  transferExportSelection.value = null
+}
+
+function acceptTransfer(response: any): boolean {
+  if (!transferOpen.value) {
+    if (response?.ticket) {
+      void post('/api/persona/transfer', { tab: personaTransferTab, action: 'cancel', ticket: response.ticket }).catch(() => {})
+    }
+    return false
+  }
+  transferTicket = String(response?.ticket ?? '')
+  clearTransferTimer()
+  const remaining = transferDeadline - Date.now()
+  if (remaining <= 0) {
+    failTransfer('本次操作已过期，请重新选择。')
+    return false
+  }
+  transferTimer = setTimeout(() => {
+    if (transferOpen.value) failTransfer('本次操作已过期，请重新选择。')
+  }, remaining)
+  return true
+}
+
+async function openPersonaTransfer() {
+  if (transferOpen.value) return
+  if (!personaTransferTab) {
+    error.value = '请刷新主干控制台后再试。'
+    return
+  }
+  error.value = ''
+  transferOpen.value = true
+  transferStep.value = 'choose'
+  transferError.value = ''
+  transferBusy.value = false
+  transferConfirming.value = false
+  transferExportSelection.value = null
+  transferPlugins.value = []
+  transferRecords.value = []
+  transferExportName.value = true
+  transferExportPrompt.value = false
+  transferPersonaId.value = selectedId.value || ''
+  transferLoading.value = true
+  cancelTransferTicket()
+  window.addEventListener('hashchange', dismissTransfer)
+  window.addEventListener('pagehide', dismissTransfer)
+  try {
+    const data = await post<any>('/api/persona/transfer', { tab: personaTransferTab, action: 'list' })
+    if (!transferOpen.value) return
+    transferPlugins.value = Array.isArray(data?.plugins) ? data.plugins : []
+    transferRecords.value = Array.isArray(data?.records) ? data.records : []
+    const dirs = transferDirections.value
+    transferDirection.value = dirs[0] ?? 'import'
+    syncTransferSelection()
+  } catch (caught: any) {
+    if (transferOpen.value) transferError.value = String(caught?.message ?? '无法读取可用插件')
+  } finally {
+    transferLoading.value = false
+  }
+}
+
+function setTransferDirection(direction: 'import' | 'export') {
+  if (transferBusy.value || transferConfirming.value || direction === transferDirection.value) return
+  transferDirection.value = direction
+  transferStep.value = 'choose'
+  transferError.value = ''
+  transferPluginId.value = ''
+  syncTransferSelection()
+}
+
+function backToTransferChoose() {
+  if (transferBusy.value || transferConfirming.value) return
+  cancelTransferTicket()
+  transferStep.value = 'choose'
+  transferError.value = ''
+  transferExportSelection.value = null
+  syncTransferSelection()
+}
+
+function onTransferFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  transferFile = input.files?.[0] ?? null
+  transferFileName.value = transferFile?.name ?? ''
+  transferError.value = ''
+}
+
+function transferTime(at: string) {
+  const date = new Date(at)
+  return Number.isNaN(date.getTime()) ? at : date.toLocaleString('zh-CN', { hour12: false })
+}
+
+function transferRecordPersona(record: TransferRecord) {
+  if (record.action !== 'export') return ''
+  const found = personas.value.find((item) => item.id === record.persona)
+  return ' · ' + (found?.name || record.persona || '')
+}
+
+async function checkExportReady(id: string) {
+  const localDirty = selectedId.value === id && loadedPersonaId.value === id && dirty.value
+  await checkPersonaExportable(id, {
+    dirty: localDirty,
+    currentConfigRevision: String(config.value?.revision ?? ''),
+  })
+}
+
+async function runTransfer(task: () => Promise<void>) {
+  if (transferBusy.value || transferConfirming.value) return
+  transferBusy.value = true
+  transferError.value = ''
+  try {
+    await task()
+  } catch (caught: any) {
+    if (!transferOpen.value) return
+    const message = String(caught?.message ?? '操作失败')
+    if (transferTicket || transferConfirming.value) failTransfer(message)
+    else transferError.value = message
+  } finally {
+    transferBusy.value = false
+    transferConfirming.value = false
+  }
+}
+
+function chosenTransferPlugin(): TransferPlugin {
+  const plugin = transferPluginsForView.value.find((item) => item.id === transferPluginId.value)
+  if (!plugin) throw new Error('请重新选择插件。')
+  return plugin
+}
+
+function nextTransfer() {
+  return runTransfer(async () => {
+    if (transferStep.value === 'choose') {
+      const plugin = chosenTransferPlugin()
+      const configRevisionNow = String(config.value?.revision ?? '')
+      transferDeadline = Date.now() + 120000
+      if (transferDirection.value === 'export') {
+        const id = transferPersonaId.value
+        if (!id) throw new Error('请先保存一个人格。')
+        const fields = ['name', 'prompt'].filter((field) =>
+          field === 'name' ? transferExportName.value : transferExportPrompt.value,
+        )
+        if (!fields.length) throw new Error('请至少选择一项导出内容。')
+        await checkExportReady(id)
+        if (!transferOpen.value) return
+        const revision = loadedPersonaId.value === id ? promptRevision.value : ''
+        const response = await post<any>('/api/persona/transfer', {
+          tab: personaTransferTab,
+          action: 'previewExport',
+          plugin: plugin.id,
+          instance: plugin.instance,
+          configRevision: configRevisionNow,
+          id,
+          fields,
+          ...(revision ? { revision } : {}),
+        })
+        if (!acceptTransfer(response)) return
+        transferExportSelection.value = { id, fields }
+        transferReviewExporting.value = true
+        transferReviewName.value = String(response?.name ?? '')
+        transferReviewPrompt.value = fields.includes('prompt') ? String(response?.prompt ?? '') : ''
+        transferStep.value = 'review'
+        return
+      }
+      if (!transferFile) throw new Error('请选择人格文件。')
+      const encoded = await encodeTransferFile(transferFile)
+      if (!transferOpen.value) return
+      const response = await post<any>('/api/persona/transfer', {
+        tab: personaTransferTab,
+        action: 'parse',
+        plugin: plugin.id,
+        instance: plugin.instance,
+        configRevision: configRevisionNow,
+        filename: encoded.filename,
+        data: encoded.data,
+      })
+      if (!acceptTransfer(response)) return
+      transferExportSelection.value = null
+      transferReviewExporting.value = false
+      transferImportName.value = String(response?.name ?? '')
+      transferImportPrompt.value = String(response?.prompt ?? '')
+      transferStep.value = 'edit'
+      return
+    }
+    if (transferStep.value === 'edit') {
+      const plugin = chosenTransferPlugin()
+      const name = transferImportName.value.trim()
+      const text = transferImportPrompt.value
+      const invalid = validateImportDraft(name, text, personas.value.map((item) => String(item.name ?? '')))
+      if (invalid) throw new Error(invalid)
+      const response = await post<any>('/api/persona/transfer', {
+        tab: personaTransferTab,
+        action: 'previewImport',
+        ticket: transferTicket,
+        plugin: plugin.id,
+        instance: plugin.instance,
+        name,
+        prompt: text,
+      })
+      if (!acceptTransfer(response)) return
+      transferReviewName.value = String(response?.name ?? name)
+      transferReviewPrompt.value = text
+      transferStep.value = 'review'
+      return
+    }
+    const plugin = chosenTransferPlugin()
+    if (Date.now() >= transferDeadline) throw new Error('本次操作已过期，请重新选择。')
+    const selection = transferExportSelection.value
+    if (selection) await checkExportReady(selection.id)
+    if (!transferTicket || !transferOpen.value) return
+    clearTransferTimer()
+    transferConfirming.value = true
+    const direction = transferReviewExporting.value ? 'export' : 'import'
+    const result = await post<any>('/api/persona/transfer', {
+      tab: personaTransferTab,
+      action: 'confirm',
+      ticket: transferTicket,
+      plugin: plugin.id,
+      instance: plugin.instance,
+      direction,
+    })
+    transferTicket = ''
+    transferConfirming.value = false
+    dismissTransfer()
+    if (direction === 'export') {
+      try {
+        const { filename, bytes } = decodeTransferDownload(result)
+        triggerDownload(filename, bytes)
+      } catch {
+        error.value = '已交付资料，但未能下载文件。请检查浏览器设置。'
+      }
+      return
+    }
+    try {
+      const latest = await api<any>('/api/model-config')
+      config.value = latest
+      configRevision.value = String(latest?.revision ?? '')
+      notice.value = '已创建新人格，当前聊天人格保持不变。'
+      emit('refresh')
+    } catch {
+      error.value = '已创建新人格。列表刷新失败，请重新读取，不要重复导入。'
+    }
+  })
+}
+
+watch([selectedId, dirty, loadedPersonaId], () => {
+  const want = selectedId.value && dirty.value && loadedPersonaId.value === selectedId.value ? selectedId.value : ''
+  if (heldEditPersonaId && heldEditPersonaId !== want) {
+    markPersonaEditing(heldEditPersonaId, false)
+    heldEditPersonaId = ''
+  }
+  if (want) {
+    markPersonaEditing(want, true)
+    heldEditPersonaId = want
+  }
+})
+
+onUnmounted(() => {
+  if (heldEditPersonaId) markPersonaEditing(heldEditPersonaId, false)
+  cancelTransferTicket()
+  window.removeEventListener('hashchange', dismissTransfer)
+  window.removeEventListener('pagehide', dismissTransfer)
+})
+
 onMounted(async () => {
   await loadConfig()
   await loadPrompt(selectedId.value)
@@ -283,6 +652,9 @@ onMounted(async () => {
   >
     <template #actions>
       <Badge variant="secondary" class="tabular-nums">{{ personas.length }} 个人格</Badge>
+      <Button variant="outline" size="sm" @click="openPersonaTransfer">
+        <Icon name="sliders" />导入 / 导出
+      </Button>
       <Button variant="outline" size="sm" @click="creating = !creating">
         <Icon :name="creating ? 'chevron-down' : 'plus'" />{{ creating ? '取消新建' : '新建人格' }}
       </Button>
@@ -430,5 +802,210 @@ onMounted(async () => {
         </CardFooter>
       </Card>
     </section>
+  </div>
+
+  <!-- 人格导入 / 导出对话框：每次确认都由主干按次授权，不复用上次授权 -->
+  <div
+    v-if="transferOpen"
+    class="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-foreground/30 p-4 backdrop-blur-[2px]"
+    role="presentation"
+    @click.self="dismissTransfer"
+  >
+    <div
+      class="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-lg"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="transfer-title"
+    >
+      <div class="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+        <h2 id="transfer-title" class="text-base font-semibold">{{ transferHeading }}</h2>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label="关闭对话框"
+          :disabled="transferBusy || transferConfirming"
+          @click="dismissTransfer"
+        >
+          <Icon name="plus" class="rotate-45" />
+        </Button>
+      </div>
+      <div class="flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed">
+        <Alert v-if="transferError" tone="danger" role="alert" class="mb-3">{{ transferError }}</Alert>
+        <p v-if="transferLoading" class="text-xs text-muted-foreground">正在读取可用插件…</p>
+        <template v-else-if="transferStep === 'choose'">
+          <template v-if="transferDirections.length === 0">
+            <p class="text-xs text-muted-foreground">暂无可用插件。请先安装并启用支持人格导入或导出的插件。</p>
+          </template>
+          <div v-else class="flex flex-col gap-3">
+            <div v-if="transferDirections.length > 1" class="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                :variant="transferDirection === 'import' ? 'default' : 'outline'"
+                :aria-pressed="transferDirection === 'import'"
+                :disabled="transferBusy || transferConfirming"
+                @click="setTransferDirection('import')"
+              >导入</Button>
+              <Button
+                type="button"
+                size="sm"
+                :variant="transferDirection === 'export' ? 'default' : 'outline'"
+                :aria-pressed="transferDirection === 'export'"
+                :disabled="transferBusy || transferConfirming"
+                @click="setTransferDirection('export')"
+              >导出</Button>
+            </div>
+            <div class="grid gap-1.5">
+              <label for="transfer-plugin" class="text-[13px] font-medium">
+                {{ transferDirection === 'export' ? '接收插件' : '解析插件' }}
+              </label>
+              <Select id="transfer-plugin" v-model="transferPluginId" :disabled="transferBusy || transferConfirming">
+                <option v-for="plugin in transferPluginsForView" :key="plugin.id" :value="plugin.id">
+                  {{ plugin.name || plugin.id }} · {{ plugin.id }}
+                </option>
+              </Select>
+              <p class="text-[11px] leading-normal text-muted-foreground">{{ transferSelectedPlugin?.id }}</p>
+            </div>
+            <template v-if="transferDirection === 'export'">
+              <div class="grid gap-1.5">
+                <label for="transfer-persona" class="text-[13px] font-medium">已保存的人格</label>
+                <Select id="transfer-persona" v-model="transferPersonaId" :disabled="transferBusy || transferConfirming">
+                  <option v-for="persona in personas" :key="persona.id" :value="persona.id">
+                    {{ persona.name || persona.id }} · {{ persona.id }}
+                  </option>
+                </Select>
+              </div>
+              <fieldset class="flex flex-col gap-1.5">
+                <legend class="text-[13px] font-medium">本次导出的内容</legend>
+                <label class="flex items-center gap-2 text-xs">
+                  <input
+                    v-model="transferExportName"
+                    type="checkbox"
+                    class="size-4 accent-[var(--color-primary)]"
+                    :disabled="transferBusy || transferConfirming"
+                  />
+                  人格名称
+                </label>
+                <label class="flex items-center gap-2 text-xs">
+                  <input
+                    v-model="transferExportPrompt"
+                    type="checkbox"
+                    class="size-4 accent-[var(--color-primary)]"
+                    :disabled="transferBusy || transferConfirming"
+                  />
+                  完整人格提示词
+                </label>
+                <p class="text-[11px] leading-normal text-muted-foreground">
+                  默认只导出人格名称；勾选完整人格提示词后，接收插件会收到该人格的完整原文。
+                </p>
+              </fieldset>
+            </template>
+            <template v-else>
+              <div class="grid gap-1.5">
+                <label for="transfer-file" class="text-[13px] font-medium">人格文件</label>
+                <input
+                  id="transfer-file"
+                  type="file"
+                  class="block w-full text-xs text-muted-foreground file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-input file:bg-card file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-foreground"
+                  :disabled="transferBusy || transferConfirming"
+                  @change="onTransferFileChange"
+                />
+                <p class="text-[11px] leading-normal text-muted-foreground">
+                  文件不超过 4 MiB。点击「解析文件」后，所选插件会收到整个文件。请仅使用你信任的插件。
+                </p>
+                <p v-if="transferFileName" class="text-[11px] leading-normal text-muted-foreground">已选择：{{ transferFileName }}</p>
+              </div>
+            </template>
+          </div>
+          <details class="mt-4 text-xs text-muted-foreground">
+            <summary class="cursor-pointer select-none font-medium text-foreground">最近的授权记录</summary>
+            <ul v-if="transferRecords.length" class="mt-2 flex flex-col gap-1.5">
+              <li v-for="(record, index) in transferRecords" :key="record.at + '-' + index">
+                <span class="font-medium text-foreground">
+                  {{ record.action === 'import' ? '导入' : '导出' }}{{ transferRecordPersona(record) }} · {{ record.result }}
+                </span>
+                <span class="block text-[11px] text-muted-foreground">{{ record.plugin }} · {{ transferTime(record.at) }}</span>
+              </li>
+            </ul>
+            <p v-else class="mt-2 text-[11px]">暂无记录</p>
+          </details>
+        </template>
+        <template v-else-if="transferStep === 'edit'">
+          <div class="flex flex-col gap-3">
+            <p class="text-xs text-muted-foreground">
+              来源插件
+              <strong class="text-foreground">{{ transferSelectedPlugin?.name }} · {{ transferSelectedPlugin?.id }}</strong>
+            </p>
+            <div class="grid gap-1.5">
+              <label for="transfer-import-name" class="text-[13px] font-medium">人格名称</label>
+              <Input
+                id="transfer-import-name"
+                v-model="transferImportName"
+                maxlength="100"
+                :disabled="transferBusy || transferConfirming"
+              />
+            </div>
+            <div class="grid gap-1.5">
+              <label for="transfer-import-prompt" class="text-[13px] font-medium">完整人格提示词</label>
+              <Textarea
+                id="transfer-import-prompt"
+                v-model="transferImportPrompt"
+                :rows="8"
+                class="font-mono text-xs leading-relaxed"
+                :disabled="transferBusy || transferConfirming"
+              />
+            </div>
+            <p class="text-[11px] leading-normal text-muted-foreground">
+              请检查文件里的指令。修改不会发回插件，请在开始解析后的两分钟内完成确认。
+            </p>
+          </div>
+        </template>
+        <template v-else>
+          <div class="flex flex-col gap-3">
+            <p class="text-xs text-muted-foreground">
+              {{ transferReviewExporting ? '接收插件' : '来源插件' }}
+              <strong class="text-foreground">{{ transferSelectedPlugin?.name }} · {{ transferSelectedPlugin?.id }}</strong>
+            </p>
+            <div class="flex flex-col gap-1 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs">
+              <span class="text-muted-foreground">{{ transferReviewNameMode }}</span>
+              <strong class="break-all">{{ transferReviewName }}</strong>
+            </div>
+            <div
+              v-if="transferReviewShowPrompt"
+              class="flex flex-col gap-1 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs"
+            >
+              <span class="text-muted-foreground">完整人格提示词</span>
+              <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">{{ transferReviewPrompt }}</pre>
+            </div>
+            <p class="text-[11px] leading-normal text-muted-foreground">{{ transferReviewNote }}</p>
+          </div>
+        </template>
+      </div>
+      <div class="flex flex-wrap items-center justify-end gap-2 border-t border-border px-5 py-3">
+        <Button
+          v-if="transferStep !== 'choose'"
+          type="button"
+          variant="ghost"
+          size="sm"
+          :disabled="transferBusy || transferConfirming"
+          @click="backToTransferChoose"
+        >重新选择</Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          :disabled="transferBusy || transferConfirming"
+          @click="dismissTransfer"
+        >取消</Button>
+        <Button
+          v-if="!transferLoading && transferDirections.length > 0"
+          type="button"
+          size="sm"
+          :disabled="transferBusy || transferConfirming"
+          @click="nextTransfer"
+        >{{ transferNextLabel }}</Button>
+      </div>
+    </div>
   </div>
 </template>

@@ -12,6 +12,17 @@ export interface ContextCacheUsage {
   hit_percent: number | null
 }
 
+// 单次模型请求性能诊断（主干 core/inference-performance.ts 与 core/ui/context.js）。
+export interface ContextPerformance {
+  input_tokens?: number
+  cached_tokens?: number
+  reused_tokens?: number
+  processed_tokens?: number
+  prefill_ms?: number
+  first_text_ms?: number
+  total_ms?: number
+}
+
 export interface ContextReferenceCost {
   currency: string
   amount: number | null
@@ -102,6 +113,7 @@ export interface UsageBucket {
 export interface ContextStatus {
   id: string
   name: string | null
+  error?: string
   policy?: ContextPolicy
   context_estimate?: ContextEstimate | null
   diary?: ContextDiaryStatus | null
@@ -125,6 +137,20 @@ export interface ContextStatus {
     memory?: UsageBucket
   }
   usage?: ContextRequestUsage | null
+  performance?: ContextPerformance | null
+}
+
+export interface PerformanceRow {
+  label: string
+  value: string
+}
+
+export interface RequestPerformanceSummary {
+  counts: PerformanceRow[]
+  times: PerformanceRow[]
+  compact: string
+  detail: string
+  notes: string[]
 }
 
 export interface RequestMetricsSummary {
@@ -137,6 +163,7 @@ export interface RequestMetricsSummary {
   scopeNote: string
   reportedAmount: string | null
   referenceAmount: string | null
+  performance: RequestPerformanceSummary | null
 }
 
 export interface ContextMeterSummary {
@@ -204,6 +231,35 @@ export function formatOptionalTokens(value: unknown): string {
     : '未报告'
 }
 
+export function formatOptionalMilliseconds(value: unknown): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) return '未报告'
+  if (value > 0 && value < 0.001) return '<0.001 ms'
+  return value.toLocaleString('zh-CN') + ' ms'
+}
+
+/** 解析单次请求的性能诊断；未报告的数值不会从缓存命中率推算（与旧控制台 context.js 一致）。 */
+export function buildPerformanceSummary(performance: ContextPerformance | null | undefined): RequestPerformanceSummary | null {
+  if (!performance || typeof performance !== 'object' || Array.isArray(performance)) return null
+  const counts: PerformanceRow[] = [
+    { label: '接口输入', value: formatOptionalTokens(performance.input_tokens) },
+    { label: '接口缓存命中', value: formatOptionalTokens(performance.cached_tokens) },
+    { label: '后端实际复用', value: formatOptionalTokens(performance.reused_tokens) },
+    { label: '后端重新处理', value: formatOptionalTokens(performance.processed_tokens) },
+  ]
+  const times: PerformanceRow[] = [
+    { label: '输入预处理', value: formatOptionalMilliseconds(performance.prefill_ms) },
+    { label: '首段正文', value: formatOptionalMilliseconds(performance.first_text_ms) },
+    { label: '请求总耗时', value: formatOptionalMilliseconds(performance.total_ms) },
+  ]
+  const notes = [
+    '首段正文从发出请求计时，直到收到第一段非空回答。正文不含思考片段和工具调用。仅统计单次模型请求，不含同轮其他请求和页面渲染。',
+    '输入预处理、实际复用和重新处理由后端报告。未报告的数值不会从缓存命中率推算。',
+  ]
+  const compact = [...counts.slice(2), ...times].map((row) => row.label + ' ' + row.value).join(' · ')
+  const detail = '最近一次请求的性能诊断：' + [...times, ...counts].map((row) => row.label + ' ' + row.value).join('；') + '。' + notes.join('')
+  return { counts, times, compact, detail, notes }
+}
+
 // 参考费用按货币符号显示：美元用 $，其余沿用 ¥（与旧控制台 context.js 一致）。
 export function formatReferenceAmount(value: number, currency: string): string {
   const symbol = currency === 'USD' ? '$' : '¥'
@@ -236,8 +292,34 @@ export function isHistoryEnabled(policy?: ContextPolicy | null): boolean {
   return policy.history_enabled ?? policy.recent_lines !== 0
 }
 
-export function formatRequestMetrics(usage?: ContextRequestUsage | null): RequestMetricsSummary {
-  const cache = usage?.cache
+export function formatRequestMetrics(
+  usage?: ContextRequestUsage | null,
+  performance?: ContextPerformance | null,
+): RequestMetricsSummary {
+  let cache = usage?.cache
+  const perf = performance && typeof performance === 'object' && !Array.isArray(performance) ? performance : null
+  // 最终 usage 快照可能省略早期 SSE 事件里的计数：仅当接口输入与缓存命中成对有效时补齐显示，绝不用后端复用数顶替。
+  const perfInput = perf?.input_tokens
+  const perfCached = perf?.cached_tokens
+  if (
+    cache?.hit_tokens == null &&
+    cache?.miss_tokens == null &&
+    cache?.hit_percent == null &&
+    typeof perfInput === 'number' &&
+    Number.isSafeInteger(perfInput) &&
+    perfInput >= 0 &&
+    typeof perfCached === 'number' &&
+    Number.isSafeInteger(perfCached) &&
+    perfCached >= 0 &&
+    perfCached <= perfInput &&
+    (usage?.input_tokens == null || usage.input_tokens === perfInput)
+  ) {
+    cache = {
+      hit_tokens: perfCached,
+      miss_tokens: perfInput - perfCached,
+      hit_percent: perfInput ? (perfCached / perfInput) * 100 : null,
+    }
+  }
   const cost = usage?.cost
   const cachePercentText =
     typeof cache?.hit_percent === 'number' &&
@@ -285,6 +367,7 @@ export function formatRequestMetrics(usage?: ContextRequestUsage | null): Reques
     scopeNote,
     reportedAmount,
     referenceAmount,
+    performance: buildPerformanceSummary(perf),
   }
 }
 
@@ -326,15 +409,18 @@ export function describeContextMeter(status: ContextStatus | null | undefined): 
   }
   const measuredText = usage
     ? `最近请求实测：输入 ${formatTokenCount(usage.input_tokens)} + 输出 ${formatTokenCount(usage.output_tokens)} = ${formatTokenCount(usage.used_tokens)} tokens；${measuredAtText}${usage.settings_changed ? '；设置已变更' : ''}`
-    : calibrated
-      ? '最近请求的实测明细暂不可用。'
-      : '尚无此模型和人格的实测记录；下一次对话后显示服务返回的 token 用量。'
+    : status?.performance
+      ? '最近一次请求未提供完整的 token 用量。'
+      : calibrated
+        ? '最近请求的实测明细暂不可用。'
+        : '尚无此模型和人格的实测记录；下一次对话后显示服务返回的 token 用量。'
 
-  const metrics = formatRequestMetrics(usage)
+  const performance = status?.error ? null : (status?.performance ?? null)
+  const metrics = formatRequestMetrics(usage, performance)
   const detailLine = estimate
     ? `${projectionPrefix} tokens。${calibrated ? basisText : ''}${measuredText}`
     : `${measuredText}${usage && percentText && hasLimit ? `；${formatTokenCount(usage.used_tokens)} / ${formatTokenCount(limit)} tokens · ${percentText}` : ''}`
-  const tooltip = `${detailLine} ${metrics.cacheDetail}${metrics.costDetail}${metrics.scopeNote}`.trim()
+  const tooltip = `${detailLine} ${metrics.cacheDetail}${metrics.costDetail}${metrics.scopeNote}${metrics.performance ? ' ' + metrics.performance.detail : ''}`.trim()
 
   return {
     hasLimit,
