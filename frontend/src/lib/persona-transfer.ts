@@ -80,6 +80,19 @@ export function validateImportDraft(name: string, prompt: string, existingNames:
   return ''
 }
 
+// 导入成功后的配置快照是否只是多了一个新人格（其余旧人格的名称/模型未被其他窗口改动）。
+export function onlyPersonaAdded(before: any, after: any): boolean {
+  const oldList = Array.isArray(before?.personas) ? before.personas : []
+  const newList = Array.isArray(after?.personas) ? after.personas : []
+  if (newList.length !== oldList.length + 1) return false
+  const map = new Map(newList.map((item: any) => [item.id, item]))
+  if (oldList.some((item: any) => !map.has(item.id))) return false
+  return oldList.every((item: any) => {
+    const fresh: any = map.get(item.id)
+    return fresh && fresh.name === item.name && (fresh.model ?? null) === (item.model ?? null)
+  })
+}
+
 export function availableTransferDirections(plugins: TransferPlugin[]): Array<'import' | 'export'> {
   const list: Array<'import' | 'export'> = []
   if (plugins.some((plugin) => plugin.canImport)) list.push('import')

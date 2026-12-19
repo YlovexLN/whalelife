@@ -507,3 +507,13 @@ test("人格导入导出纯逻辑：方向能力、草稿校验、文件编码�
   assert.throws(() => transfer.decodeTransferDownload({ filename: "x" }));
 });
 
+
+test("导入后只有确认没有其他人格被改过，才允许推进草稿的配置版本", async () => {
+  const transfer = await import(new URL("../frontend/src/lib/persona-transfer.ts", import.meta.url).href);
+  const before = { personas: [{ id: "a", name: "人格甲", model: null }] };
+  const added = { personas: [...before.personas, { id: "b", name: "新人格", model: null }] };
+  assert.equal(transfer.onlyPersonaAdded(before, added), true);
+  assert.equal(transfer.onlyPersonaAdded(before, { personas: [{ id: "a", name: "新名称", model: null }, { id: "b", name: "新人格", model: null }] }), false);
+  assert.equal(transfer.onlyPersonaAdded(before, { personas: before.personas }), false);
+});
+

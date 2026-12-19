@@ -27,6 +27,7 @@ import {
   decodeTransferDownload,
   encodeTransferFile,
   markPersonaEditing,
+  onlyPersonaAdded,
   personaTransferTab,
   pluginsForDirection,
   triggerDownload,
@@ -105,6 +106,83 @@ const promptReady = computed(
   () => !!selected.value && loadedPersonaId.value === selectedId.value && !loadingPrompt.value,
 )
 
+// 按人格保留未保存草稿：切换编辑对象不丢输入，另一个窗口导出时仍能收到未保存提醒。
+interface PersonaDraftState {
+  name: string
+  model: string
+  prompt: string
+  originalName: string
+  originalModel: string
+  originalPrompt: string
+  promptRevision: string
+  configRevision: string
+  dirty: boolean
+}
+const personaDrafts = new Map<string, PersonaDraftState>()
+const draftIds = ref<Set<string>>(new Set())
+
+function hasDraft(id: string) {
+  return draftIds.value.has(id)
+}
+
+function refreshDraftIds() {
+  draftIds.value = new Set(personaDrafts.keys())
+}
+
+function formIsDirty() {
+  return (
+    editName.value.trim() !== originalName.value.trim() ||
+    editModel.value !== originalModel.value ||
+    prompt.value !== originalPrompt.value
+  )
+}
+
+// 把当前表单（属于 loadedPersonaId）同步进草稿表：有修改就记下并持有编辑锁，改回原样就释放。
+function syncLoadedDraft() {
+  const id = loadedPersonaId.value
+  if (!id) return
+  if (formIsDirty()) {
+    personaDrafts.set(id, {
+      name: editName.value,
+      model: editModel.value,
+      prompt: prompt.value,
+      originalName: originalName.value,
+      originalModel: originalModel.value,
+      originalPrompt: originalPrompt.value,
+      promptRevision: promptRevision.value,
+      configRevision: configRevision.value,
+      dirty: true,
+    })
+    markPersonaEditing(id, true)
+  } else if (personaDrafts.delete(id)) {
+    markPersonaEditing(id, false)
+  }
+  refreshDraftIds()
+}
+
+function restoreDraft(id: string): boolean {
+  const draft = personaDrafts.get(id)
+  if (!draft) return false
+  editName.value = draft.name
+  editModel.value = draft.model
+  prompt.value = draft.prompt
+  originalName.value = draft.originalName
+  originalModel.value = draft.originalModel
+  originalPrompt.value = draft.originalPrompt
+  promptRevision.value = draft.promptRevision
+  configRevision.value = draft.configRevision
+  loadedPersonaId.value = id
+  loadingPrompt.value = false
+  return true
+}
+
+function discardDraft(id: string) {
+  if (personaDrafts.delete(id)) {
+    markPersonaEditing(id, false)
+    refreshDraftIds()
+  }
+}
+
 function clearPromptForm() {
   editName.value = ''
   editModel.value = ''
@@ -140,6 +218,11 @@ async function loadPrompt(id: string) {
     return
   }
   const target = id
+  // 该人格有未保存草稿：直接恢复草稿，不重新请求覆盖用户输入。
+  if (restoreDraft(target)) {
+    error.value = ''
+    return
+  }
   // 切换人格立即清空旧表单；读取完成前保存不可用。
   clearPromptForm()
   loadingPrompt.value = true
@@ -171,12 +254,19 @@ async function loadPrompt(id: string) {
   }
 }
 
-watch(selectedId, (id) => {
+watch(selectedId, (id, previousId) => {
+  // 先把上一个人格的未保存修改收进草稿表（同时保持编辑锁），再切换。
+  if (previousId && previousId !== id) syncLoadedDraft()
   notice.value = ''
   loadPrompt(id)
 })
 
+watch([editName, editModel, prompt, loadedPersonaId], () => {
+  syncLoadedDraft()
+})
+
 async function reloadSelected() {
+  discardDraft(selectedId.value)
   await loadConfig()
   await loadPrompt(selectedId.value)
 }
@@ -202,6 +292,7 @@ async function saveSelected(activate: boolean) {
       configRevision: configRevision.value || config.value.revision,
       activate,
     })
+    discardDraft(targetId)
     if (selectedId.value !== targetId) return
     if (result?.config) {
       config.value = result.config
@@ -308,7 +399,9 @@ let transferTicket = ''
 let transferDeadline = 0
 let transferTimer: ReturnType<typeof setTimeout> | undefined
 let transferFile: File | null = null
-let heldEditPersonaId = ''
+let transferGeneration = 0
+let transferAbort: AbortController | null = null
+let transferBaseConfigRevision = ''
 
 const transferDirections = computed(() => availableTransferDirections(transferPlugins.value))
 const transferPluginsForView = computed(() => pluginsForDirection(transferPlugins.value, transferDirection.value))
@@ -352,6 +445,28 @@ function cancelTransferTicket() {
   }
 }
 
+function abortTransferRequest() {
+  if (transferAbort) {
+    transferAbort.abort()
+    transferAbort = null
+  }
+}
+
+async function transferRequest(action: string, params: Record<string, unknown> = {}, generation = transferGeneration): Promise<any> {
+  const controller = new AbortController()
+  transferAbort = controller
+  try {
+    return await post<any>(
+      '/api/persona/transfer',
+      { tab: personaTransferTab, action, ...params },
+      { signal: controller.signal },
+    )
+  } finally {
+    if (transferAbort === controller) transferAbort = null
+    void generation
+  }
+}
+
 function syncTransferSelection() {
   const list = transferPluginsForView.value
   if (!list.some((plugin) => plugin.id === transferPluginId.value)) transferPluginId.value = list[0]?.id ?? ''
@@ -362,6 +477,8 @@ function syncTransferSelection() {
 
 function dismissTransfer() {
   if (transferConfirming.value) return
+  transferGeneration += 1
+  abortTransferRequest()
   cancelTransferTicket()
   transferOpen.value = false
   transferStep.value = 'choose'
@@ -371,6 +488,14 @@ function dismissTransfer() {
   transferExportSelection.value = null
   window.removeEventListener('hashchange', dismissTransfer)
   window.removeEventListener('pagehide', dismissTransfer)
+  window.removeEventListener('keydown', onTransferKeydown)
+}
+
+function onTransferKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && transferOpen.value) {
+    event.preventDefault()
+    dismissTransfer()
+  }
 }
 
 function failTransfer(message: string) {
@@ -380,8 +505,8 @@ function failTransfer(message: string) {
   transferExportSelection.value = null
 }
 
-function acceptTransfer(response: any): boolean {
-  if (!transferOpen.value) {
+function acceptTransfer(response: any, generation = transferGeneration): boolean {
+  if (generation !== transferGeneration || !transferOpen.value) {
     if (response?.ticket) {
       void post('/api/persona/transfer', { tab: personaTransferTab, action: 'cancel', ticket: response.ticket }).catch(() => {})
     }
@@ -407,6 +532,8 @@ async function openPersonaTransfer() {
     return
   }
   error.value = ''
+  const generation = ++transferGeneration
+  transferBaseConfigRevision = String(config.value?.revision ?? '')
   transferOpen.value = true
   transferStep.value = 'choose'
   transferError.value = ''
@@ -420,20 +547,24 @@ async function openPersonaTransfer() {
   transferPersonaId.value = selectedId.value || ''
   transferLoading.value = true
   cancelTransferTicket()
+  abortTransferRequest()
   window.addEventListener('hashchange', dismissTransfer)
   window.addEventListener('pagehide', dismissTransfer)
+  window.addEventListener('keydown', onTransferKeydown)
   try {
-    const data = await post<any>('/api/persona/transfer', { tab: personaTransferTab, action: 'list' })
-    if (!transferOpen.value) return
+    const data = await transferRequest('list', {}, generation)
+    if (generation !== transferGeneration || !transferOpen.value) return
     transferPlugins.value = Array.isArray(data?.plugins) ? data.plugins : []
     transferRecords.value = Array.isArray(data?.records) ? data.records : []
     const dirs = transferDirections.value
     transferDirection.value = dirs[0] ?? 'import'
     syncTransferSelection()
   } catch (caught: any) {
-    if (transferOpen.value) transferError.value = String(caught?.message ?? '无法读取可用插件')
+    if (generation === transferGeneration && transferOpen.value) {
+      transferError.value = String(caught?.message ?? '无法读取可用插件')
+    }
   } finally {
-    transferLoading.value = false
+    if (generation === transferGeneration) transferLoading.value = false
   }
 }
 
@@ -443,6 +574,10 @@ function setTransferDirection(direction: 'import' | 'export') {
   transferStep.value = 'choose'
   transferError.value = ''
   transferPluginId.value = ''
+  transferFile = null
+  transferFileName.value = ''
+  transferExportName.value = true
+  transferExportPrompt.value = false
   syncTransferSelection()
 }
 
@@ -452,6 +587,10 @@ function backToTransferChoose() {
   transferStep.value = 'choose'
   transferError.value = ''
   transferExportSelection.value = null
+  transferFile = null
+  transferFileName.value = ''
+  transferExportName.value = true
+  transferExportPrompt.value = false
   syncTransferSelection()
 }
 
@@ -474,27 +613,34 @@ function transferRecordPersona(record: TransferRecord) {
 }
 
 async function checkExportReady(id: string) {
-  const localDirty = selectedId.value === id && loadedPersonaId.value === id && dirty.value
+  const draft = personaDrafts.get(id)
+  const currentDirty = loadedPersonaId.value === id && formIsDirty()
+  const localDirty = !!draft?.dirty || currentDirty
+  const draftConfigRevision = draft?.configRevision ?? (loadedPersonaId.value === id ? configRevision.value : '')
   await checkPersonaExportable(id, {
     dirty: localDirty,
+    draftConfigRevision: draftConfigRevision || undefined,
     currentConfigRevision: String(config.value?.revision ?? ''),
   })
 }
 
-async function runTransfer(task: () => Promise<void>) {
+async function runTransfer(task: (generation: number) => Promise<void>) {
   if (transferBusy.value || transferConfirming.value) return
+  const generation = transferGeneration
   transferBusy.value = true
   transferError.value = ''
   try {
-    await task()
+    await task(generation)
   } catch (caught: any) {
-    if (!transferOpen.value) return
+    if (generation !== transferGeneration || !transferOpen.value) return
     const message = String(caught?.message ?? '操作失败')
     if (transferTicket || transferConfirming.value) failTransfer(message)
     else transferError.value = message
   } finally {
-    transferBusy.value = false
-    transferConfirming.value = false
+    if (generation === transferGeneration) {
+      transferBusy.value = false
+      transferConfirming.value = false
+    }
   }
 }
 
@@ -505,7 +651,7 @@ function chosenTransferPlugin(): TransferPlugin {
 }
 
 function nextTransfer() {
-  return runTransfer(async () => {
+  return runTransfer(async (generation) => {
     if (transferStep.value === 'choose') {
       const plugin = chosenTransferPlugin()
       const configRevisionNow = String(config.value?.revision ?? '')
@@ -518,19 +664,17 @@ function nextTransfer() {
         )
         if (!fields.length) throw new Error('请至少选择一项导出内容。')
         await checkExportReady(id)
-        if (!transferOpen.value) return
+        if (generation !== transferGeneration || !transferOpen.value) return
         const revision = loadedPersonaId.value === id ? promptRevision.value : ''
-        const response = await post<any>('/api/persona/transfer', {
-          tab: personaTransferTab,
-          action: 'previewExport',
+        const response = await transferRequest('previewExport', {
           plugin: plugin.id,
           instance: plugin.instance,
           configRevision: configRevisionNow,
           id,
           fields,
           ...(revision ? { revision } : {}),
-        })
-        if (!acceptTransfer(response)) return
+        }, generation)
+        if (!acceptTransfer(response, generation)) return
         transferExportSelection.value = { id, fields }
         transferReviewExporting.value = true
         transferReviewName.value = String(response?.name ?? '')
@@ -540,17 +684,15 @@ function nextTransfer() {
       }
       if (!transferFile) throw new Error('请选择人格文件。')
       const encoded = await encodeTransferFile(transferFile)
-      if (!transferOpen.value) return
-      const response = await post<any>('/api/persona/transfer', {
-        tab: personaTransferTab,
-        action: 'parse',
+      if (generation !== transferGeneration || !transferOpen.value) return
+      const response = await transferRequest('parse', {
         plugin: plugin.id,
         instance: plugin.instance,
         configRevision: configRevisionNow,
         filename: encoded.filename,
         data: encoded.data,
-      })
-      if (!acceptTransfer(response)) return
+      }, generation)
+      if (!acceptTransfer(response, generation)) return
       transferExportSelection.value = null
       transferReviewExporting.value = false
       transferImportName.value = String(response?.name ?? '')
@@ -563,17 +705,19 @@ function nextTransfer() {
       const name = transferImportName.value.trim()
       const text = transferImportPrompt.value
       const invalid = validateImportDraft(name, text, personas.value.map((item) => String(item.name ?? '')))
-      if (invalid) throw new Error(invalid)
-      const response = await post<any>('/api/persona/transfer', {
-        tab: personaTransferTab,
-        action: 'previewImport',
+      if (invalid) {
+        // 本地校验失败：留在编辑页，保留用户输入与票据，直接修改后重试。
+        transferError.value = invalid
+        return
+      }
+      const response = await transferRequest('previewImport', {
         ticket: transferTicket,
         plugin: plugin.id,
         instance: plugin.instance,
         name,
         prompt: text,
-      })
-      if (!acceptTransfer(response)) return
+      }, generation)
+      if (!acceptTransfer(response, generation)) return
       transferReviewName.value = String(response?.name ?? name)
       transferReviewPrompt.value = text
       transferStep.value = 'review'
@@ -583,18 +727,16 @@ function nextTransfer() {
     if (Date.now() >= transferDeadline) throw new Error('本次操作已过期，请重新选择。')
     const selection = transferExportSelection.value
     if (selection) await checkExportReady(selection.id)
-    if (!transferTicket || !transferOpen.value) return
+    if (generation !== transferGeneration || !transferTicket || !transferOpen.value) return
     clearTransferTimer()
     transferConfirming.value = true
     const direction = transferReviewExporting.value ? 'export' : 'import'
-    const result = await post<any>('/api/persona/transfer', {
-      tab: personaTransferTab,
-      action: 'confirm',
+    const result = await transferRequest('confirm', {
       ticket: transferTicket,
       plugin: plugin.id,
       instance: plugin.instance,
       direction,
-    })
+    }, generation)
     transferTicket = ''
     transferConfirming.value = false
     dismissTransfer()
@@ -609,9 +751,20 @@ function nextTransfer() {
     }
     try {
       const latest = await api<any>('/api/model-config')
+      const latestRevision = String(latest?.revision ?? '')
+      const before = config.value
       config.value = latest
-      configRevision.value = String(latest?.revision ?? '')
-      notice.value = '已创建新人格，当前聊天人格保持不变。'
+      // 仅当导入前后没有其他窗口的修改（只新增了一个人格）时，才把旧草稿的配置版本推进；
+      // 否则保留旧版本，让后续保存触发 409 并提示冲突，绝不覆盖别人刚保存的改名。
+      if (result?.configRevision && latestRevision === result.configRevision && onlyPersonaAdded(before, latest)) {
+        if (configRevision.value === transferBaseConfigRevision) configRevision.value = latestRevision
+        for (const draft of personaDrafts.values()) {
+          if (draft.configRevision === transferBaseConfigRevision) draft.configRevision = latestRevision
+        }
+        notice.value = '已创建新人格，当前聊天人格保持不变。'
+      } else {
+        notice.value = '已创建新人格；期间配置有其他修改，未保存的草稿仍保留，保存时会提示冲突。'
+      }
       emit('refresh')
     } catch {
       error.value = '已创建新人格。列表刷新失败，请重新读取，不要重复导入。'
@@ -619,23 +772,15 @@ function nextTransfer() {
   })
 }
 
-watch([selectedId, dirty, loadedPersonaId], () => {
-  const want = selectedId.value && dirty.value && loadedPersonaId.value === selectedId.value ? selectedId.value : ''
-  if (heldEditPersonaId && heldEditPersonaId !== want) {
-    markPersonaEditing(heldEditPersonaId, false)
-    heldEditPersonaId = ''
-  }
-  if (want) {
-    markPersonaEditing(want, true)
-    heldEditPersonaId = want
-  }
-})
-
 onUnmounted(() => {
-  if (heldEditPersonaId) markPersonaEditing(heldEditPersonaId, false)
+  syncLoadedDraft()
+  for (const id of [...personaDrafts.keys()]) markPersonaEditing(id, false)
+  transferGeneration += 1
+  abortTransferRequest()
   cancelTransferTicket()
   window.removeEventListener('hashchange', dismissTransfer)
   window.removeEventListener('pagehide', dismissTransfer)
+  window.removeEventListener('keydown', onTransferKeydown)
 })
 
 onMounted(async () => {
@@ -719,7 +864,10 @@ onMounted(async () => {
                 @click="selectedId = persona.id"
               >
                 <span class="min-w-0 truncate">{{ persona.name || persona.id }}</span>
-                <Badge v-if="persona.id === activePersona" variant="success">当前</Badge>
+                <span class="flex shrink-0 items-center gap-1">
+                  <Badge v-if="hasDraft(persona.id)" variant="warning">有草稿</Badge>
+                  <Badge v-if="persona.id === activePersona" variant="success">当前</Badge>
+                </span>
               </button>
             </li>
           </ul>
@@ -824,7 +972,7 @@ onMounted(async () => {
           variant="ghost"
           size="icon"
           aria-label="关闭对话框"
-          :disabled="transferBusy || transferConfirming"
+          :disabled="transferConfirming"
           @click="dismissTransfer"
         >
           <Icon name="plus" class="rotate-45" />
@@ -995,7 +1143,7 @@ onMounted(async () => {
           type="button"
           variant="outline"
           size="sm"
-          :disabled="transferBusy || transferConfirming"
+          :disabled="transferConfirming"
           @click="dismissTransfer"
         >取消</Button>
         <Button

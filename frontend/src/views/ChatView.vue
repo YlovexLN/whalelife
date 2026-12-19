@@ -116,6 +116,7 @@ const failedMedia = ref<Set<string>>(new Set())
 const contextStatus = ref<ContextStatus | null>(null)
 const contextLoading = ref(false)
 const contextError = ref("")
+const contextLoadedAt = ref(0)
 // 规范 6.1：对话页要占满剩余视口高度且不出现双滚动条。先给一个近似值，挂载后按实际页头/顶栏高度测量。
 const panelHeight = ref("calc(100dvh - 11rem)")
 
@@ -392,6 +393,15 @@ const enterHint = computed(() =>
 )
 const errorBanner = computed(() => loadError.value || actionError.value)
 const contextMeter = computed(() => (contextStatus.value ? describeContextMeter(contextStatus.value) : null))
+const contextTitle = computed(() => {
+  const base = contextMeter.value?.tooltip || contextError.value || ""
+  if (!base) return ""
+  if (!contextLoadedAt.value) return base
+  const at = new Date(contextLoadedAt.value).toLocaleTimeString("zh-CN", { hour12: false })
+  return contextError.value
+    ? base + "（当前读取失败，显示的是上次成功读取的结果，时间 " + at + "）"
+    : base + "（上次成功读取 " + at + "）"
+})
 const contextBarFillClass = computed(() => {
   const tone = contextMeter.value?.tone
   if (tone === "danger") return "bg-destructive"
@@ -1083,11 +1093,20 @@ function failTurn(data: any) {
     }
     turnError.value = message + " 这条消息已交给会话处理，但尚未确认是否写入会话历史；原文不会退回输入框，请先核对历史，不要重复发送。"
   } else {
-    // 确认真没发出去：撤掉乐观上屏的气泡，把原文放回输入区；图片留在待确认区点「恢复」取回。
+    // 确认真没发出去：撤掉乐观上屏的气泡。
     messages.value = messages.value.filter((item) => item.key !== pending.clientMessageId)
-    if (!composer.value.trim()) composer.value = pending.text
-    else if (!composer.value.includes(pending.text)) composer.value = pending.text + "\n" + composer.value
-    turnError.value = message + " 原文已放回输入框。"
+    const hadDraft = composer.value.trim().length > 0
+    if (pending.images.length > 0) {
+      // 带图发送失败：图片与配文已记入待确认轮次；输入框保留用户随后写的草稿，
+      // 配文只在用户点「恢复」时追加一次（避免先插一次、恢复又追加一次）。
+      if (!hadDraft) composer.value = pending.text
+      turnError.value = message + (hadDraft ? " 图片与配文已留在待确认区，可在上方点「恢复」取回。" : " 原文已放回输入框。")
+    } else {
+      // 纯文字失败不进入待确认附件，原文直接放回输入框。
+      if (!hadDraft) composer.value = pending.text
+      else if (composer.value !== pending.text) composer.value = pending.text + "\n" + composer.value
+      turnError.value = message + " 原文已放回输入框。"
+    }
   }
   clearTurn()
   scheduleStick()
@@ -1210,6 +1229,7 @@ async function loadContext(targetId = sessionId.value) {
     const data = await api<ContextStatus>("/api/session/context?id=" + encodeURIComponent(targetId))
     if (disposed || seq !== contextSeq || targetId !== sessionId.value) return
     contextStatus.value = data
+    contextLoadedAt.value = Date.now()
     await nextTick()
     measure()
   } catch (caught: any) {
@@ -1605,8 +1625,13 @@ function onComposerKeydown(event: KeyboardEvent) {
   if (canSend.value) send()
 }
 
+function onWindowFocus() {
+  if (!disposed && connection.value === "open" && sessionId.value) void loadContext()
+}
+
 onMounted(() => {
   window.addEventListener("resize", onResize)
+  window.addEventListener("focus", onWindowFocus)
   nextTick().then(() => {
     if (disposed) return
     measure()
@@ -1622,6 +1647,7 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true
   window.removeEventListener("resize", onResize)
+  window.removeEventListener("focus", onWindowFocus)
   if (resizeObserver) {
     resizeObserver.disconnect()
     resizeObserver = undefined
@@ -1731,7 +1757,7 @@ onUnmounted(() => {
     <div
       v-if="sessionId"
       class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-border bg-card px-3 py-2 text-xs"
-      :title="contextMeter?.tooltip || contextError || ''"
+      :title="contextTitle"
     >
       <template v-if="contextError && !contextMeter">
         <Icon name="alert" class="size-3.5 text-destructive" />
