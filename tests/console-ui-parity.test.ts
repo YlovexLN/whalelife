@@ -517,3 +517,14 @@ test("导入后只有确认没有其他人格被改过，才允许推进草稿�
   assert.equal(transfer.onlyPersonaAdded(before, { personas: before.personas }), false);
 });
 
+
+test("人格草稿的配置与正文基线版本不随后续刷新或新建人格前移", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  assert.equal(pd.draftConfigRevisionFor(undefined, "r1"), "r1");
+  assert.equal(pd.draftPromptRevisionFor(undefined, "p1"), "p1");
+  const existing = { configRevision: "r0", promptRevision: "p0" };
+  assert.equal(pd.draftConfigRevisionFor(existing, "r2"), "r0");
+  assert.equal(pd.draftPromptRevisionFor(existing, "p2"), "p0");
+  assert.equal(typeof pd.sharedPersonaDrafts.get, "function");
+});
+

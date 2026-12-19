@@ -5,6 +5,7 @@
 -->
 <script setup vapor lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import ConfirmBar from '@/components/ui/ConfirmBar.vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -21,6 +22,13 @@ import Select from '@/components/ui/Select.vue'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import { navigate } from '@/lib/router'
+import {
+  draftConfigRevisionFor,
+  draftPromptRevisionFor,
+  sharedPersonaDrafts,
+  sharedPersonaSelection,
+  type PersonaDraftState,
+} from '@/lib/persona-drafts'
 import {
   availableTransferDirections,
   checkPersonaExportable,
@@ -106,19 +114,8 @@ const promptReady = computed(
   () => !!selected.value && loadedPersonaId.value === selectedId.value && !loadingPrompt.value,
 )
 
-// 按人格保留未保存草稿：切换编辑对象不丢输入，另一个窗口导出时仍能收到未保存提醒。
-interface PersonaDraftState {
-  name: string
-  model: string
-  prompt: string
-  originalName: string
-  originalModel: string
-  originalPrompt: string
-  promptRevision: string
-  configRevision: string
-  dirty: boolean
-}
-const personaDrafts = new Map<string, PersonaDraftState>()
+// 按人格保留未保存草稿：草稿表为模块级共享，站内切换页面后仍保留；切换编辑对象不丢输入，另一窗口仍能收到未保存提醒。
+const personaDrafts = sharedPersonaDrafts
 const draftIds = ref<Set<string>>(new Set())
 
 function hasDraft(id: string) {
@@ -142,6 +139,7 @@ function syncLoadedDraft() {
   const id = loadedPersonaId.value
   if (!id) return
   if (formIsDirty()) {
+    const existing = personaDrafts.get(id)
     personaDrafts.set(id, {
       name: editName.value,
       model: editModel.value,
@@ -149,8 +147,9 @@ function syncLoadedDraft() {
       originalName: originalName.value,
       originalModel: originalModel.value,
       originalPrompt: originalPrompt.value,
-      promptRevision: promptRevision.value,
-      configRevision: configRevision.value,
+      // 基线版本只取首次形成草稿时的值，不随后续列表刷新或新建人格自动前移。
+      promptRevision: draftPromptRevisionFor(existing, promptRevision.value),
+      configRevision: draftConfigRevisionFor(existing, configRevision.value),
       dirty: true,
     })
     markPersonaEditing(id, true)
@@ -200,7 +199,6 @@ async function loadConfig() {
   try {
     const data = await api<any>('/api/model-config')
     config.value = data
-    configRevision.value = String(data?.revision ?? '')
     const list = Array.isArray(data?.personas) ? data.personas : []
     if (!selectedId.value || !list.some((item: any) => item.id === selectedId.value)) {
       selectedId.value = data?.activePersona || list[0]?.id || ''
@@ -212,28 +210,46 @@ async function loadConfig() {
   }
 }
 
+let promptSeq = 0
+let promptLoadingTarget = ''
+
 async function loadPrompt(id: string) {
   if (!id) {
+    promptSeq += 1
     clearPromptForm()
+    loadingPrompt.value = false
+    promptLoadingTarget = ''
     return
   }
+  if (loadingPrompt.value && promptLoadingTarget === id) return
   const target = id
   // 该人格有未保存草稿：直接恢复草稿，不重新请求覆盖用户输入。
   if (restoreDraft(target)) {
+    promptSeq += 1
     error.value = ''
+    loadingPrompt.value = false
+    promptLoadingTarget = ''
     return
   }
+  const seq = ++promptSeq
+  // 名称、模型与配置版本都取自同一次 config 快照；等待正文期间列表被刷新时，
+  // 仍用同一快照保存，使后续保存以旧版本提交并由主干返回 409 冲突，绝不覆盖别人已保存的改名/模型。
+  const snapshot = config.value
+  const snapshotRevision = String(snapshot?.revision ?? '')
+  const snapshotMeta = (Array.isArray(snapshot?.personas) ? snapshot.personas : []).find((item: any) => item.id === target)
   // 切换人格立即清空旧表单；读取完成前保存不可用。
   clearPromptForm()
   loadingPrompt.value = true
+  promptLoadingTarget = target
   error.value = ''
   try {
-    const meta = personas.value.find((item) => item.id === target)
     const data = await api<any>('/api/persona?id=' + encodeURIComponent(target))
-    if (selectedId.value !== target) return
+    if (seq !== promptSeq || selectedId.value !== target) return
     if (typeof data?.id === 'string' && data.id !== target) return
-    const nextName = String(meta?.name ?? data?.name ?? target)
-    const nextModel = typeof meta?.model === 'string' ? meta.model : ''
+    // 晚到结果不覆盖用户已开始编辑的表单（例如首次进入时重复发起的读取）。
+    if (loadedPersonaId.value === target && formIsDirty()) return
+    const nextName = String(snapshotMeta?.name ?? data?.name ?? target)
+    const nextModel = typeof snapshotMeta?.model === 'string' ? snapshotMeta.model : ''
     const nextPrompt = String(data?.prompt ?? '')
     editName.value = nextName
     editModel.value = nextModel
@@ -242,23 +258,28 @@ async function loadPrompt(id: string) {
     originalModel.value = nextModel
     originalPrompt.value = nextPrompt
     promptRevision.value = String(data?.revision ?? '')
-    configRevision.value = String(config.value?.revision ?? '')
+    configRevision.value = snapshotRevision
     loadedPersonaId.value = target
   } catch (caught: any) {
-    if (selectedId.value !== target) return
+    if (seq !== promptSeq || selectedId.value !== target) return
     // 读取失败时保持空表单，不能拿上一个人格的正文去保存。
     clearPromptForm()
     error.value = String(caught?.message ?? '无法读取人格正文')
   } finally {
-    if (selectedId.value === target) loadingPrompt.value = false
+    if (seq === promptSeq) {
+      loadingPrompt.value = false
+      if (promptLoadingTarget === target) promptLoadingTarget = ''
+    }
   }
 }
 
 watch(selectedId, (id, previousId) => {
   // 先把上一个人格的未保存修改收进草稿表（同时保持编辑锁），再切换。
   if (previousId && previousId !== id) syncLoadedDraft()
+  reloadConfirm.value = false
   notice.value = ''
-  loadPrompt(id)
+  sharedPersonaSelection.id = id
+  void loadPrompt(id)
 })
 
 watch([editName, editModel, prompt, loadedPersonaId], () => {
@@ -266,6 +287,17 @@ watch([editName, editModel, prompt, loadedPersonaId], () => {
 })
 
 async function reloadSelected() {
+  if (dirty.value || personaDrafts.has(selectedId.value)) {
+    reloadConfirm.value = true
+    return
+  }
+  await performReload()
+}
+
+const reloadConfirm = ref(false)
+
+async function performReload() {
+  reloadConfirm.value = false
   discardDraft(selectedId.value)
   await loadConfig()
   await loadPrompt(selectedId.value)
@@ -289,7 +321,7 @@ async function saveSelected(activate: boolean) {
       model: editModel.value || null,
       prompt: prompt.value,
       revision: promptRevision.value,
-      configRevision: configRevision.value || config.value.revision,
+      configRevision: configRevision.value,
       activate,
     })
     discardDraft(targetId)
@@ -315,7 +347,7 @@ async function saveSelected(activate: boolean) {
       : '人格配置已保存。'
     emit('refresh')
   } catch (caught: any) {
-    error.value = caught?.status === 409 ? '人格或配置已变化，请重新读取后再保存。' : String(caught?.message ?? '保存失败')
+    error.value = caught?.status === 409 ? '人格或配置已变化，当前输入尚未丢弃；请确认后在「重新读取」中放弃修改并载入最新内容。' : String(caught?.message ?? '保存失败')
   } finally {
     saving.value = false
   }
@@ -358,8 +390,8 @@ async function createPersona() {
     newModel.value = ''
     newPrompt.value = ''
     if (result?.config) {
+      // 只更新列表快照；不把新配置版本赋给其他未保存草稿（其基线版本保持不变，保存时由主干判 409）。
       config.value = result.config
-      configRevision.value = String(result.config.revision ?? '')
     } else {
       await loadConfig()
     }
@@ -400,7 +432,6 @@ let transferDeadline = 0
 let transferTimer: ReturnType<typeof setTimeout> | undefined
 let transferFile: File | null = null
 let transferGeneration = 0
-let transferAbort: AbortController | null = null
 let transferBaseConfigRevision = ''
 
 const transferDirections = computed(() => availableTransferDirections(transferPlugins.value))
@@ -445,26 +476,11 @@ function cancelTransferTicket() {
   }
 }
 
-function abortTransferRequest() {
-  if (transferAbort) {
-    transferAbort.abort()
-    transferAbort = null
-  }
-}
-
+// 不再 abort 在途请求：关闭对话框后迟到的响应仍会到达，由 acceptTransfer 按代次丢弃并立即 cancel 其票据，
+// 这样主干记录为「已取消」而非等待两分钟记为「已超时」。
 async function transferRequest(action: string, params: Record<string, unknown> = {}, generation = transferGeneration): Promise<any> {
-  const controller = new AbortController()
-  transferAbort = controller
-  try {
-    return await post<any>(
-      '/api/persona/transfer',
-      { tab: personaTransferTab, action, ...params },
-      { signal: controller.signal },
-    )
-  } finally {
-    if (transferAbort === controller) transferAbort = null
-    void generation
-  }
+  void generation
+  return await post<any>('/api/persona/transfer', { tab: personaTransferTab, action, ...params })
 }
 
 function syncTransferSelection() {
@@ -478,7 +494,6 @@ function syncTransferSelection() {
 function dismissTransfer() {
   if (transferConfirming.value) return
   transferGeneration += 1
-  abortTransferRequest()
   cancelTransferTicket()
   transferOpen.value = false
   transferStep.value = 'choose'
@@ -547,7 +562,6 @@ async function openPersonaTransfer() {
   transferPersonaId.value = selectedId.value || ''
   transferLoading.value = true
   cancelTransferTicket()
-  abortTransferRequest()
   window.addEventListener('hashchange', dismissTransfer)
   window.addEventListener('pagehide', dismissTransfer)
   window.addEventListener('keydown', onTransferKeydown)
@@ -773,10 +787,10 @@ function nextTransfer() {
 }
 
 onUnmounted(() => {
+  // 站内切页不丢草稿与编辑锁：保存当前表单到共享草稿表；锁保留到保存/明确放弃为止。
   syncLoadedDraft()
-  for (const id of [...personaDrafts.keys()]) markPersonaEditing(id, false)
+  sharedPersonaSelection.id = selectedId.value
   transferGeneration += 1
-  abortTransferRequest()
   cancelTransferTicket()
   window.removeEventListener('hashchange', dismissTransfer)
   window.removeEventListener('pagehide', dismissTransfer)
@@ -784,7 +798,12 @@ onUnmounted(() => {
 })
 
 onMounted(async () => {
+  draftIds.value = new Set(personaDrafts.keys())
   await loadConfig()
+  const remembered = sharedPersonaSelection.id
+  if (remembered && remembered !== selectedId.value && personas.value.some((item: any) => item.id === remembered)) {
+    selectedId.value = remembered
+  }
   await loadPrompt(selectedId.value)
 })
 </script>
@@ -888,6 +907,15 @@ onMounted(async () => {
           <CardDescription v-if="selected" class="font-mono text-xs break-all">{{ selected.id }}</CardDescription>
         </CardHeader>
         <CardContent class="grid gap-4">
+          <ConfirmBar
+            v-if="reloadConfirm"
+            tone="warning"
+            message="放弃当前未保存的修改并重新读取已保存的人格配置？"
+            confirm-label="放弃修改"
+            cancel-label="取消"
+            @confirm="performReload"
+            @cancel="reloadConfirm = false"
+          />
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
           <p v-else-if="selected && !promptReady" class="text-xs text-muted-foreground">尚未读取到所选人格的正文，保存暂不可用；请点击「重新读取」。</p>
           <template v-else-if="selected">

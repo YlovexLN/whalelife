@@ -396,7 +396,9 @@ const contextMeter = computed(() => (contextStatus.value ? describeContextMeter(
 const contextTitle = computed(() => {
   const base = contextMeter.value?.tooltip || contextError.value || ""
   if (!base) return ""
-  if (!contextLoadedAt.value) return base
+  // 只有当前会话确有成功读取过的旧结果时才提「上次成功读取」；切换会话后的失败提示不携带上一个会话的时间。
+  const meterMatchesSession = !!contextStatus.value && (!sessionId.value || contextStatus.value.id === sessionId.value)
+  if (!contextLoadedAt.value || !meterMatchesSession) return base
   const at = new Date(contextLoadedAt.value).toLocaleTimeString("zh-CN", { hour12: false })
   return contextError.value
     ? base + "（当前读取失败，显示的是上次成功读取的结果，时间 " + at + "）"
@@ -1219,6 +1221,7 @@ async function loadContext(targetId = sessionId.value) {
   const seq = ++contextSeq
   if (!targetId) {
     contextStatus.value = null
+    contextLoadedAt.value = 0
     contextError.value = ""
     contextLoading.value = false
     return
@@ -1447,6 +1450,7 @@ async function selectSession(nextId: string) {
     messages.value = []
     paging.value = { start: 0, end: 0, total: 0, hasMore: false }
     contextStatus.value = null
+    contextLoadedAt.value = 0
     await Promise.all([loadHistory(), loadContext(id)])
   } catch (caught: any) {
     if (disposed) return
@@ -1480,6 +1484,7 @@ async function createSession() {
     messages.value = []
     paging.value = { start: 0, end: 0, total: 0, hasMore: false }
     contextStatus.value = null
+    contextLoadedAt.value = 0
     await refreshSessions()
     await Promise.all([loadHistory(), loadContext(id)])
   } catch (caught: any) {
