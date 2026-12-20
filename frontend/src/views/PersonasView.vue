@@ -33,12 +33,14 @@ import {
   sharedPersonaCreateOutcome,
   sharedPersonaDrafts,
   sharedPersonaNotice,
+  sharedPersonaSaveOutcome,
   sharedPersonaSelection,
   type PersonaCreatePending,
   type PersonaDraftState,
 } from '@/lib/persona-drafts'
 import {
   availableTransferDirections,
+  checkPersonaEditing,
   checkPersonaExportable,
   decodeTransferDownload,
   encodeTransferFile,
@@ -366,6 +368,80 @@ async function performReload() {
   await loadPrompt(selectedId.value)
 }
 
+const saveOutcome = reactive(sharedPersonaSaveOutcome)
+
+/**
+ * 应用保存成功结果：列表快照、当前聊天人格标记、提示与草稿基线都以服务端结果为准。
+ * 用户在保存等待期间（或切页重建后的表单里）补写的新输入保留，并以本次结果为新的基线。
+ */
+function applySaveOutcome() {
+  if (saveOutcome.version === saveOutcome.applied) return
+  saveOutcome.applied = saveOutcome.version
+  const id = saveOutcome.id
+  const submitted = saveOutcome.submitted
+  const saved = saveOutcome.persona
+  if (saveOutcome.config) applyConfigSnapshot(saveOutcome.config)
+  else void loadConfig()
+  if (saveOutcome.notice) setNotice(saveOutcome.notice)
+  const nextConfigRevision = String(saveOutcome.config?.revision ?? '')
+  const savedRevision = saved ? String(saved.revision ?? '') : ''
+  const savedName = saved ? String(saved.name ?? submitted?.name ?? '') : (submitted?.name ?? '')
+  const savedModel = saved
+    ? (typeof saved.model === 'string' ? saved.model : '')
+    : (submitted?.model ?? '')
+  const savedPrompt = saved ? String(saved.prompt ?? submitted?.prompt ?? '') : (submitted?.prompt ?? '')
+  if (submitted) {
+    const draft = personaDrafts.get(id)
+    const draftIsNewer =
+      !!draft &&
+      (draft.name.trim() !== submitted.name ||
+        (draft.model || null) !== submitted.model ||
+        draft.prompt !== submitted.prompt)
+    if (draftIsNewer) {
+      // 保存后又补写了：草稿以本次保存结果为基线，下一次保存即可成功。
+      draft.originalName = savedName
+      draft.originalModel = savedModel
+      draft.originalPrompt = savedPrompt
+      if (savedRevision) draft.promptRevision = savedRevision
+      if (nextConfigRevision) draft.configRevision = nextConfigRevision
+      refreshDraftIds()
+    } else if (draft) {
+      discardDraft(id)
+    }
+    const editingSaved = selectedId.value === id && loadedPersonaId.value === id
+    if (editingSaved) {
+      const formNewer =
+        editName.value.trim() !== submitted.name ||
+        (editModel.value || null) !== submitted.model ||
+        prompt.value !== submitted.prompt
+      if (formNewer) {
+        // 保留补写内容，只推进基线版本。
+        originalName.value = savedName
+        originalModel.value = savedModel
+        originalPrompt.value = savedPrompt
+        if (savedRevision) promptRevision.value = savedRevision
+        if (nextConfigRevision) configRevision.value = nextConfigRevision
+        syncLoadedDraft()
+      } else {
+        editName.value = savedName
+        editModel.value = savedModel
+        prompt.value = savedPrompt
+        originalName.value = savedName
+        originalModel.value = savedModel
+        originalPrompt.value = savedPrompt
+        if (savedRevision) promptRevision.value = savedRevision
+        if (nextConfigRevision) configRevision.value = nextConfigRevision
+      }
+    }
+  }
+  emit('refresh')
+}
+
+watch(
+  () => saveOutcome.version,
+  () => applySaveOutcome(),
+)
+
 async function saveSelected(activate: boolean) {
   if (!selected.value || !config.value || saving.value || !promptReady.value) return
   const targetId = selectedId.value
@@ -377,7 +453,7 @@ async function saveSelected(activate: boolean) {
   saving.value = true
   error.value = ''
   setNotice('')
-  // 记下这次真正提交的内容：回执到达时用它判断表单是否已被用户改过。
+  // 记下这次真正提交的内容：回执到达时用它判断表单/草稿是否又被补写。
   const submitted = {
     name: trimmedName,
     model: editModel.value || null,
@@ -393,52 +469,17 @@ async function saveSelected(activate: boolean) {
       configRevision: configRevision.value,
       activate,
     })
-    // 列表与当前聊天人格标记始终按服务端最新快照刷新：即使用户已切到别的人格，也要看到真实启用状态。
-    if (result?.config) applyConfigSnapshot(result.config)
-    else void loadConfig()
-    // 用户在这次保存之后又写了新内容（可能发生在切页重建后的表单里）：保留新输入，不按旧回执清稿。
-    const newerInput =
-      loadedPersonaId.value === targetId &&
-      (editName.value.trim() !== submitted.name ||
-        (editModel.value || null) !== submitted.model ||
-        prompt.value !== submitted.prompt)
-    const draft = personaDrafts.get(targetId)
-    const draftIsNewer =
-      !!draft &&
-      (draft.name.trim() !== submitted.name ||
-        (draft.model || null) !== submitted.model ||
-        draft.prompt !== submitted.prompt)
-    if (!draftIsNewer) discardDraft(targetId)
-    if (selectedId.value !== targetId) return
-    if (draftIsNewer) {
-      // 表单里是更新的内容：只更新基线版本，保留用户输入，交给下一次保存。
-      configRevision.value = String(result?.config?.revision ?? configRevision.value)
-      const savedPersona = result?.persona
-      if (savedPersona && loadedPersonaId.value === targetId) {
-        promptRevision.value = String(savedPersona.revision ?? promptRevision.value)
-      }
-      emit('refresh')
-      return
-    }
-    if (!newerInput && result?.config) configRevision.value = String(result.config.revision ?? '')
-    const savedPersona = result?.persona
-    if (savedPersona && !newerInput) {
-      editName.value = String(savedPersona.name ?? trimmedName)
-      editModel.value = typeof savedPersona.model === 'string' ? savedPersona.model : ''
-      prompt.value = String(savedPersona.prompt ?? prompt.value)
-      originalName.value = editName.value
-      originalModel.value = editModel.value
-      originalPrompt.value = prompt.value
-      promptRevision.value = String(savedPersona.revision ?? promptRevision.value)
-    } else if (!newerInput) {
-      await reloadSelected()
-    }
-    setNotice(
-      activate
-        ? '已保存并启用「' + editName.value + '」，继续使用当前会话。'
-        : '人格配置已保存。',
-    )
-    emit('refresh')
+    const savedName = String(result?.persona?.name ?? trimmedName)
+    const notice = activate
+      ? '已保存并启用「' + savedName + '」，继续使用当前会话。'
+      : '人格配置已保存。'
+    // 结果写入共享状态：发起页可能已经卸载，当前挂载的页面据此同步配置版本、当前标记与基线。
+    saveOutcome.id = targetId
+    saveOutcome.config = result?.config ?? null
+    saveOutcome.persona = result?.persona ?? null
+    saveOutcome.submitted = submitted
+    saveOutcome.notice = notice
+    saveOutcome.version += 1
   } catch (caught: any) {
     error.value = caught?.status === 409 ? '人格或配置已变化，当前输入尚未丢弃；请确认后在「重新读取」中放弃修改并载入最新内容。' : String(caught?.message ?? '保存失败')
   } finally {
@@ -446,14 +487,14 @@ async function saveSelected(activate: boolean) {
   }
 }
 
-function canDeleteSelected() {
+function canDeleteSelected(ignoreDeleting = false) {
   return (
     !!selected.value &&
     selected.value.id !== activePersona.value &&
     personas.value.length > 1 &&
     !dirty.value &&
     !saving.value &&
-    !deleting.value &&
+    (ignoreDeleting || !deleting.value) &&
     promptReady.value
   )
 }
@@ -474,20 +515,31 @@ async function performDelete() {
   if (!target || deleting.value || !canDeleteSelected()) return
   deleting.value = true
   error.value = ''
+  const configRevisionBefore = String(config.value?.revision ?? '')
   try {
+    // 确认时再核对其他标签页是否正有未保存编辑（与导出共用同一编辑锁）。
+    await checkPersonaEditing(target.id)
+    if (selectedId.value !== target.id || !canDeleteSelected(true)) throw new Error('当前人格或页面已变化，请重新确认。')
     const nextConfig = await post<any>('/api/persona/delete', {
       id: target.id,
       revision: promptRevision.value,
-      configRevision: String(config.value?.revision ?? ''),
+      configRevision: configRevisionBefore,
       confirmed: true,
     })
     deleteConfirm.value = false
     discardDraft(target.id)
+    // 只推进基于本次删除前配置版本形成的草稿：其他窗口冲突或更旧版本的草稿继续保持 409 保护。
+    const nextRevision = String(nextConfig?.revision ?? '')
+    for (const draft of personaDrafts.values()) {
+      if (draft.configRevision === configRevisionBefore) draft.configRevision = nextRevision
+    }
+    if (configRevision.value === configRevisionBefore) configRevision.value = nextRevision
     applyConfigSnapshot(nextConfig)
     selectPersona(String(nextConfig?.activePersona ?? ''))
     setNotice('已删除人格「' + (target.name || target.id) + '」，聊天记录和记忆已保留。')
     emit('refresh')
   } catch (caught: any) {
+    deleteConfirm.value = false
     error.value = String(caught?.message ?? '删除人格失败')
   } finally {
     deleting.value = false
@@ -1111,6 +1163,8 @@ onMounted(async () => {
   // 离开前提交的创建若结果不明确，先核实是否已写入，避免同一次新建被原样重复提交；未写入则保留输入可正常重试。
   if (createDraft.pending && !createDraft.submitting) await runPendingVerification()
   await loadPrompt(selectedId.value)
+  // 保存结果可能在卸载期间到达：挂载后补应用列表、当前标记与基线。
+  if (saveOutcome.version !== saveOutcome.applied) applySaveOutcome()
   // 提示最后恢复：创建结果可能在卸载期间到达，返回本页时仍要看得见。
   if (sharedNotice.text) notice.value = sharedNotice.text
 })
@@ -1245,11 +1299,11 @@ onMounted(async () => {
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div class="grid gap-1.5">
                 <label for="edit-persona-name" class="text-[13px] font-medium">人格名称</label>
-                <Input id="edit-persona-name" v-model="editName" maxlength="100" :disabled="saving" placeholder="例如：写作助手" />
+                <Input id="edit-persona-name" v-model="editName" maxlength="100" :disabled="saving || deleting" placeholder="例如：写作助手" />
               </div>
               <div class="grid gap-1.5">
                 <label for="edit-persona-model" class="text-[13px] font-medium">专属对话模型</label>
-                <Select id="edit-persona-model" v-model="editModel" :disabled="saving">
+                <Select id="edit-persona-model" v-model="editModel" :disabled="saving || deleting">
                   <option value="">跟随默认对话模型</option>
                   <option v-for="model in selectableChatModels(editModel)" :key="model.id" :value="model.id">
                     {{ model.name || model.id }}{{ isEligibleChatModel(model) ? '' : '（当前不可用）' }}
@@ -1263,7 +1317,7 @@ onMounted(async () => {
                 id="edit-persona-prompt"
                 v-model="prompt"
                 :rows="14"
-                :disabled="saving"
+                :disabled="saving || deleting"
                 placeholder="填写人格系统提示词…"
                 class="font-mono text-xs leading-relaxed"
               />

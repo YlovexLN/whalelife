@@ -165,26 +165,15 @@ export function markPersonaEditing(id: string, editing: boolean): void {
   void channel
 }
 
-/** 导出前检查：未保存修改、配置版本一致、其他窗口没有正在编辑同一个人格。 */
-export async function checkPersonaExportable(
-  id: string,
-  options: { dirty: boolean; draftConfigRevision?: string; currentConfigRevision: string },
-): Promise<void> {
-  if (options.dirty) throw new Error(PERSONA_TRANSFER_UNSAVED)
-  if (
-    options.currentConfigRevision !== '' &&
-    options.draftConfigRevision &&
-    options.draftConfigRevision !== options.currentConfigRevision
-  ) {
-    throw new Error('配置已更改，请重新读取人格后再导出。')
-  }
+/** 检查其他窗口是否正在编辑该人格（有未保存修改）：导出与删除前都先确认。 */
+export async function checkPersonaEditing(id: string): Promise<void> {
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined
   if (locks) {
     const available = await locks.request(LOCK_PREFIX + id, { ifAvailable: true }, (lock) => !!lock)
     if (!available) throw new Error(PERSONA_TRANSFER_UNSAVED)
   } else {
     const channel = ensureEditChannel()
-    if (!channel) throw new Error('当前浏览器无法核对其他窗口的编辑状态，请更换浏览器后再导出。')
+    if (!channel) throw new Error('当前浏览器无法核对其他窗口的编辑状态，请更换浏览器后再试。')
     const check = randomCheck()
     let blocked = false
     const receive = (event: MessageEvent) => {
@@ -200,6 +189,22 @@ export async function checkPersonaExportable(
     if (blocked) throw new Error(PERSONA_TRANSFER_UNSAVED)
   }
   if (dirtyPersonas.has(id)) throw new Error(PERSONA_TRANSFER_UNSAVED)
+}
+
+/** 导出前检查：未保存修改、配置版本一致、其他窗口没有正在编辑同一个人格。 */
+export async function checkPersonaExportable(
+  id: string,
+  options: { dirty: boolean; draftConfigRevision?: string; currentConfigRevision: string },
+): Promise<void> {
+  if (options.dirty) throw new Error(PERSONA_TRANSFER_UNSAVED)
+  if (
+    options.currentConfigRevision !== '' &&
+    options.draftConfigRevision &&
+    options.draftConfigRevision !== options.currentConfigRevision
+  ) {
+    throw new Error('配置已更改，请重新读取人格后再导出。')
+  }
+  await checkPersonaEditing(id)
 }
 
 /** 触发浏览器下载（仅浏览器环境使用）。 */

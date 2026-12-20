@@ -71,6 +71,35 @@ export const sharedPersonaCreateOutcome: {
   notice: '',
 }
 
+/** 一次人格保存（含启用）的实际提交内容：回执到达时用于判断表单/草稿是否又被补写。 */
+export interface PersonaSaveSubmission {
+  name: string
+  model: string | null
+  prompt: string
+}
+
+/**
+ * 保存成功结果：挂载中的页面（包括保存发起页卸载后重建的页面）据此同步配置快照、当前聊天人格标记、
+ * 草稿基线与提示。version/applied 让同一结果只应用一次；卸载期间到达的结果在下次挂载时补应用。
+ */
+export const sharedPersonaSaveOutcome: {
+  version: number
+  applied: number
+  id: string
+  config: any
+  persona: any
+  submitted: PersonaSaveSubmission | null
+  notice: string
+} = {
+  version: 0,
+  applied: 0,
+  id: '',
+  config: null,
+  persona: null,
+  submitted: null,
+  notice: '',
+}
+
 /** 草稿的配置版本始终保留首次形成草稿时的基线，不随后续列表刷新或新建人格自动前移。 */
 export function draftConfigRevisionFor(existing: PersonaDraftState | undefined, current: string): string {
   return existing?.configRevision ?? current

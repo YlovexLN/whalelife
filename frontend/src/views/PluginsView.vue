@@ -4,7 +4,7 @@
   Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 -->
 <script setup vapor lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
@@ -19,6 +19,7 @@ import Select from '@/components/ui/Select.vue'
 import { api, post } from '@/lib/api'
 import {
   marketActionLabels,
+  marketDecisionNotice,
   marketplaceTab,
   marketRequestPending,
   marketRequestStatus,
@@ -294,14 +295,47 @@ const marketError = ref('')
 const marketNotice = ref('')
 const marketView = ref<MarketPermissionView | null>(null)
 const marketDrafts = ref<Record<string, { install: boolean; update: boolean }>>({})
-const marketReview = ref<{ request: MarketPermissionRequest; approve: boolean } | null>(null)
+const marketReviewId = ref('')
+const marketReview = computed<MarketPermissionRequest | null>(() => {
+  if (!marketReviewId.value) return null
+  return marketView.value?.requests.find((item) => item.requestId === marketReviewId.value) ?? null
+})
+const marketReviewPending = computed(() => !!marketReview.value && marketRequestPending(marketReview.value))
 
+/** 服务器确认写入某个插件后，只同步这一行的草稿，保留其他行尚未保存的选择。 */
+function applyMarketPlugin(view: MarketPermissionView | null, pluginId: string) {
+  const plugin = view?.plugins.find((item) => item.id === pluginId)
+  if (!plugin) return
+  marketDrafts.value = {
+    ...marketDrafts.value,
+    [pluginId]: { install: plugin.install === true, update: plugin.update === true },
+  }
+}
+
+/** 面板载入/刷新：保留已有未保存草稿，只为新出现的插件建立草稿，并移除已不存在的插件。 */
 function syncMarketDrafts(view: MarketPermissionView | null) {
   const drafts: Record<string, { install: boolean; update: boolean }> = {}
   for (const plugin of view?.plugins ?? []) {
-    drafts[plugin.id] = { install: plugin.install === true, update: plugin.update === true }
+    drafts[plugin.id] = marketDrafts.value[plugin.id] ?? { install: plugin.install === true, update: plugin.update === true }
   }
   marketDrafts.value = drafts
+}
+
+function syncMarketReview(view: MarketPermissionView | null) {
+  if (!marketReviewId.value) return
+  const request = view?.requests.find((item) => item.requestId === marketReviewId.value)
+  if (!request || !marketRequestPending(request)) marketReviewId.value = ''
+}
+
+async function refreshMarketplaceView() {
+  try {
+    const view = await api<MarketPermissionView>('/api/marketplace')
+    marketView.value = view
+    syncMarketDrafts(view)
+    syncMarketReview(view)
+  } catch {
+    // 保留上层错误提示，刷新失败不覆盖。
+  }
 }
 
 async function loadMarketplace() {
@@ -312,6 +346,7 @@ async function loadMarketplace() {
     const view = await api<MarketPermissionView>('/api/marketplace')
     marketView.value = view
     syncMarketDrafts(view)
+    syncMarketReview(view)
   } catch (caught: any) {
     marketError.value = String(caught?.message ?? '无法读取 AI 商店权限')
   } finally {
@@ -354,10 +389,13 @@ async function saveMarketPermission(pluginId: string) {
       revision: view.revision,
     })
     marketView.value = next
-    syncMarketDrafts(next)
+    // 只回填本次保存的这一行；其他插件尚未保存的下拉选择保持原样。
+    applyMarketPlugin(next, pluginId)
     marketNotice.value = '已保存「' + (plugin.name || pluginId) + '」的 AI 商店权限。'
   } catch (caught: any) {
-    marketError.value = String(caught?.message ?? '保存权限失败')
+    const message = String(caught?.message ?? '保存权限失败')
+    await refreshMarketplaceView()
+    marketError.value = message
   } finally {
     marketBusy.value = ''
   }
@@ -375,15 +413,27 @@ async function decideMarketRequest(requestId: string, approve: boolean) {
       approve,
     })
     marketView.value = next
-    syncMarketDrafts(next)
-    marketReview.value = null
-    marketNotice.value = approve ? '已确认本次申请，正在执行。' : '已拒绝本次申请，原有权限设置保持不变。'
+    // 按本次申请 ID 的实际状态与消息提示，失败/完成不能继续显示「正在执行」。
+    const decided = next.requests?.find((item) => item.requestId === requestId)
+    marketNotice.value = marketDecisionNotice(decided, approve)
+    marketReviewId.value = ''
   } catch (caught: any) {
-    marketError.value = String(caught?.message ?? '处理申请失败')
+    const message = String(caught?.message ?? '处理申请失败')
+    // 申请可能已被其他窗口处理或过期：重读列表，旧确认条随之失效。
+    await refreshMarketplaceView()
+    marketError.value = message
   } finally {
     marketBusy.value = ''
   }
 }
+
+// 顶栏「刷新」会替换 status 快照：权限面板打开时同时重读申请和授权。
+watch(
+  () => props.status,
+  () => {
+    if (marketOpen.value) void refreshMarketplaceView()
+  },
+)
 
 onMounted(() => {
   void loadCommunityIcons()
@@ -434,6 +484,12 @@ onMounted(() => {
         </div>
       </CardHeader>
       <CardContent v-if="marketOpen" class="grid gap-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <p class="text-xs text-muted-foreground">申请与授权以主干返回的当前状态为准。</p>
+          <Button variant="outline" size="sm" :disabled="marketLoading" @click="loadMarketplace">
+            <Icon name="refresh" />{{ marketLoading ? '刷新中…' : '刷新申请' }}
+          </Button>
+        </div>
         <p v-if="marketError" role="alert" class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">
           {{ marketError }}
         </p>
@@ -475,7 +531,7 @@ onMounted(() => {
                     <Button
                       size="sm"
                       :disabled="marketBusy !== ''"
-                      @click="marketReview = { request, approve: true }"
+                      @click="marketReviewId = request.requestId"
                     >查看并确认</Button>
                   </template>
                   <Badge v-else :variant="request.status === 'applied' ? 'success' : request.status === 'failed' ? 'destructive' : 'outline'">
@@ -488,22 +544,26 @@ onMounted(() => {
 
           <div v-if="marketReview" class="rounded-lg border border-warning/30 bg-warning-soft/40 px-3 py-2.5 text-xs leading-relaxed">
             <p class="font-medium text-foreground">
-              确认执行：{{ marketActionLabels[marketReview.request.action] || marketReview.request.action }}
-              「{{ marketReview.request.name }}」v{{ marketReview.request.version }}（{{ marketReview.request.id }}）
+              确认执行：{{ marketActionLabels[marketReview.action] || marketReview.action }}
+              「{{ marketReview.name }}」v{{ marketReview.version }}（{{ marketReview.id }}）
             </p>
             <p class="mt-1 text-muted-foreground">
-              申请方 {{ marketReview.request.plugin }} v{{ marketReview.request.pluginVersion }}。安装会启用新插件，更新可能重启插件；只批准这一次操作，保留原有权限设置。
+              申请方 {{ marketReview.plugin }} v{{ marketReview.pluginVersion }}。安装会启用新插件，更新可能重启插件；只批准这一次操作，保留原有权限设置。
             </p>
-            <ol v-if="marketReview.request.steps?.length" class="mt-1 list-decimal pl-5 text-muted-foreground">
-              <li v-for="step in marketReview.request.steps" :key="step.id + ':' + step.action">
+            <ol v-if="marketReview.steps?.length" class="mt-1 list-decimal pl-5 text-muted-foreground">
+              <li v-for="step in marketReview.steps" :key="step.id + ':' + step.action">
                 {{ marketActionLabels[step.action] || step.action }} {{ step.name }} v{{ step.version }}（{{ step.id }}）
               </li>
             </ol>
-            <div class="mt-2 flex flex-wrap items-center gap-1.5">
-              <Button size="sm" :disabled="marketBusy !== ''" @click="decideMarketRequest(marketReview.request.requestId, marketReview.approve)">
+            <div v-if="marketReviewPending" class="mt-2 flex flex-wrap items-center gap-1.5">
+              <Button size="sm" :disabled="marketBusy !== ''" @click="decideMarketRequest(marketReview.requestId, true)">
                 {{ marketBusy.startsWith('decide:') ? '正在处理…' : '仅允许这一次' }}
               </Button>
-              <Button variant="ghost" size="sm" :disabled="marketBusy !== ''" @click="marketReview = null">取消</Button>
+              <Button variant="ghost" size="sm" :disabled="marketBusy !== ''" @click="marketReviewId = ''">取消</Button>
+            </div>
+            <div v-else class="mt-2 flex flex-wrap items-center gap-2 text-muted-foreground">
+              <span>该申请已处理或失效：{{ marketRequestStatus(marketReview) }}</span>
+              <Button variant="ghost" size="sm" @click="marketReviewId = ''">关闭</Button>
             </div>
           </div>
 

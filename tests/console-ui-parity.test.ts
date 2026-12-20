@@ -566,5 +566,12 @@ test("AI 商店权限：待处理判定、状态文案与授权查找表", async
   assert.equal(grants.get("p")?.install, true);
   assert.equal(grants.get("missing"), undefined);
   assert.equal(market.marketActionLabels.install, "安装");
+  // 决定后的提示按实际状态给出，失败/完成不得继续声称正在执行。
+  const baseRequest = { ...request, status: "pending", message: "等待确认" };
+  assert.match(market.marketDecisionNotice({ ...baseRequest, status: "failed", message: "未能确认操作完成，请在控制台核对，勿自动重试。" }, true), /失败.*核对.*勿自动重试/);
+  assert.doesNotMatch(market.marketDecisionNotice({ ...baseRequest, status: "failed", message: "核对后重试" }, true), /正在执行/);
+  assert.match(market.marketDecisionNotice({ ...baseRequest, status: "applied", message: "已安装。" }, true), /已完成.*已安装/);
+  assert.equal(market.marketDecisionNotice({ ...baseRequest, status: "declined", message: "用户已拒绝本次申请。" }, false), "用户已拒绝本次申请。");
+  assert.match(market.marketDecisionNotice({ ...baseRequest, status: "running", message: "已确认，正在执行。" }, true), /正在执行/);
 });
 
