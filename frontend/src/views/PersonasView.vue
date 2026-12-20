@@ -4,7 +4,7 @@
   Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 -->
 <script setup vapor lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import ConfirmBar from '@/components/ui/ConfirmBar.vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
@@ -67,20 +67,8 @@ const testingSession = ref(false)
 const error = ref('')
 const notice = ref('')
 
-// 新建人格尚未提交时，面板与三个字段跨站内切页保留（旧版行为），显式重新打开后仍可找回输入。
-const creating = ref(sharedPersonaCreateDraft.open)
-const newName = ref(sharedPersonaCreateDraft.name)
-const newModel = ref(sharedPersonaCreateDraft.model)
-const newPrompt = ref(sharedPersonaCreateDraft.prompt)
-
-function syncCreateDraft() {
-  sharedPersonaCreateDraft.open = creating.value
-  sharedPersonaCreateDraft.name = newName.value
-  sharedPersonaCreateDraft.model = newModel.value
-  sharedPersonaCreateDraft.prompt = newPrompt.value
-}
-
-watch([creating, newName, newModel, newPrompt], syncCreateDraft)
+// 新建人格表单与“创建中”状态共用模块级响应式对象：站内切页重建后仍保留输入，并能识别进行中的创建，避免重复提交。
+const createDraft = reactive(sharedPersonaCreateDraft)
 
 const personas = computed<any[]>(() => (Array.isArray(config.value?.personas) ? config.value.personas : []))
 const providers = computed<any[]>(() => (Array.isArray(config.value?.providers) ? config.value.providers : []))
@@ -292,12 +280,16 @@ async function loadPrompt(id: string) {
   }
 }
 
+function selectPersona(id: string) {
+  selectedId.value = id
+  sharedPersonaSelection.id = id
+}
+
 watch(selectedId, (id, previousId) => {
   // 先把上一个人格的未保存修改收进草稿表（同时保持编辑锁），再切换。
   if (previousId && previousId !== id) syncLoadedDraft()
   reloadConfirm.value = false
   notice.value = ''
-  sharedPersonaSelection.id = id
   void loadPrompt(id)
 })
 
@@ -394,23 +386,36 @@ async function startTestSession() {
 }
 
 async function createPersona() {
-  if (!config.value || !newName.value.trim() || saving.value) return
+  if (!config.value || !createDraft.name.trim() || saving.value || createDraft.submitting) return
   saving.value = true
+  createDraft.submitting = true
   error.value = ''
   notice.value = ''
+  const submitted = {
+    name: createDraft.name.trim(),
+    model: createDraft.model || null,
+    prompt: createDraft.prompt,
+  }
   try {
     const result = await post<any>('/api/persona/config', {
-      name: newName.value.trim(),
-      model: newModel.value || null,
-      prompt: newPrompt.value,
+      name: submitted.name,
+      model: submitted.model,
+      prompt: submitted.prompt,
       configRevision: config.value.revision,
       activate: false,
     })
-    creating.value = false
-    newName.value = ''
-    newModel.value = ''
-    newPrompt.value = ''
-    syncCreateDraft()
+    // 成功时只清理与本次提交一致的共享草稿；若用户已在别处改了表单，不覆盖新输入。
+    if (
+      createDraft.name.trim() === submitted.name &&
+      (createDraft.model || null) === submitted.model &&
+      createDraft.prompt === submitted.prompt
+    ) {
+      createDraft.open = false
+      createDraft.name = ''
+      createDraft.model = ''
+      createDraft.prompt = ''
+    }
+    createDraft.submitting = false
     if (result?.config) {
       // 只更新列表快照；不把新配置版本赋给其他未保存草稿（其基线版本保持不变，保存时由主干判 409）。
       config.value = result.config
@@ -421,6 +426,7 @@ async function createPersona() {
     notice.value = '新人格已创建。'
     emit('refresh')
   } catch (caught: any) {
+    createDraft.submitting = false
     error.value = caught?.status === 409 ? '配置已变化，请刷新后重试。' : String(caught?.message ?? '创建失败')
   } finally {
     saving.value = false
@@ -811,8 +817,8 @@ function nextTransfer() {
 onUnmounted(() => {
   // 站内切页不丢草稿与编辑锁：保存当前表单到共享草稿表；锁保留到保存/明确放弃为止。
   syncLoadedDraft()
-  syncCreateDraft()
-  sharedPersonaSelection.id = selectedId.value
+  // 列表还没加载出有效选择时保留上次记录的编辑对象，避免中途再切页把记忆清空。
+  if (selectedId.value) sharedPersonaSelection.id = selectedId.value
   transferGeneration += 1
   cancelTransferTicket()
   window.removeEventListener('hashchange', dismissTransfer)
@@ -843,8 +849,8 @@ onMounted(async () => {
       <Button variant="outline" size="sm" @click="openPersonaTransfer">
         <Icon name="sliders" />导入 / 导出
       </Button>
-      <Button variant="outline" size="sm" :disabled="saving" @click="creating = !creating">
-        <Icon :name="creating ? 'chevron-down' : 'plus'" />{{ creating ? '取消新建' : '新建人格' }}
+      <Button variant="outline" size="sm" :disabled="saving || createDraft.submitting" @click="createDraft.open = !createDraft.open">
+        <Icon :name="createDraft.open ? 'chevron-down' : 'plus'" />{{ createDraft.open ? '取消新建' : '新建人格' }}
       </Button>
     </template>
   </PageHeader>
@@ -852,7 +858,7 @@ onMounted(async () => {
   <Alert v-if="error" tone="danger" role="alert" class="mb-4">{{ error }}</Alert>
   <Alert v-if="notice" tone="success" role="status" class="mb-4">{{ notice }}</Alert>
 
-  <Card v-if="creating" class="mb-6">
+  <Card v-if="createDraft.open" class="mb-6">
     <CardHeader>
       <CardTitle>新建人格</CardTitle>
       <CardDescription>填写名称、可选专属对话模型与人格提示词正文。</CardDescription>
@@ -861,11 +867,11 @@ onMounted(async () => {
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div class="grid gap-1.5">
           <label for="new-persona-name" class="text-[13px] font-medium">名称</label>
-          <Input id="new-persona-name" v-model="newName" maxlength="100" :disabled="saving" placeholder="例如：写作助手" />
+          <Input id="new-persona-name" v-model="createDraft.name" maxlength="100" :disabled="saving || createDraft.submitting" placeholder="例如：写作助手" />
         </div>
         <div class="grid gap-1.5">
           <label for="new-persona-model" class="text-[13px] font-medium">专属对话模型（可选）</label>
-          <Select id="new-persona-model" v-model="newModel" :disabled="saving">
+          <Select id="new-persona-model" v-model="createDraft.model" :disabled="saving || createDraft.submitting">
             <option value="">跟随默认对话模型</option>
             <option v-for="model in eligibleChatModels" :key="model.id" :value="model.id">{{ model.name || model.id }}</option>
           </Select>
@@ -873,13 +879,13 @@ onMounted(async () => {
       </div>
       <div class="grid gap-1.5">
         <label for="new-persona-prompt" class="text-[13px] font-medium">人格正文</label>
-        <Textarea id="new-persona-prompt" v-model="newPrompt" :rows="5" :disabled="saving" placeholder="描述语气、边界、偏好与回答方式…" />
+        <Textarea id="new-persona-prompt" v-model="createDraft.prompt" :rows="5" :disabled="saving || createDraft.submitting" placeholder="描述语气、边界、偏好与回答方式…" />
       </div>
     </CardContent>
     <CardFooter class="justify-end">
-      <Button variant="ghost" size="sm" :disabled="saving" @click="creating = false">取消</Button>
-      <Button size="sm" :disabled="saving || !newName.trim()" @click="createPersona">
-        <Icon name="check" />{{ saving ? '创建中…' : '创建' }}
+      <Button variant="ghost" size="sm" :disabled="saving || createDraft.submitting" @click="createDraft.open = false">取消</Button>
+      <Button size="sm" :disabled="saving || createDraft.submitting || !createDraft.name.trim()" @click="createPersona">
+        <Icon name="check" />{{ createDraft.submitting ? '创建中…' : '创建' }}
       </Button>
     </CardFooter>
   </Card>
@@ -904,7 +910,7 @@ onMounted(async () => {
                     ? 'bg-primary-soft font-semibold text-accent-foreground'
                     : 'text-foreground hover:bg-accent',
                 ]"
-                @click="selectedId = persona.id"
+                @click="selectPersona(persona.id)"
               >
                 <span class="min-w-0 truncate">{{ persona.name || persona.id }}</span>
                 <span class="flex shrink-0 items-center gap-1">

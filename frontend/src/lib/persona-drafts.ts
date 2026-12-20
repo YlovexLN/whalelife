@@ -27,12 +27,15 @@ export interface PersonaCreateDraftState {
   name: string
   model: string
   prompt: string
+  /** 创建请求进行中：切页重建后据此禁用重复提交。 */
+  submitting: boolean
 }
 export const sharedPersonaCreateDraft: PersonaCreateDraftState = {
   open: false,
   name: '',
   model: '',
   prompt: '',
+  submitting: false,
 }
 
 /** 草稿的配置版本始终保留首次形成草稿时的基线，不随后续列表刷新或新建人格自动前移。 */
