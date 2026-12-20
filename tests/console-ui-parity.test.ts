@@ -526,7 +526,45 @@ test("人格草稿的配置与正文基线版本不随后续刷新或新建人�
   assert.equal(pd.draftConfigRevisionFor(existing, "r2"), "r0");
   assert.equal(pd.draftPromptRevisionFor(existing, "p2"), "p0");
   assert.equal(typeof pd.sharedPersonaDrafts.get, "function");
-  assert.deepEqual(pd.sharedPersonaCreateDraft, { open: false, name: "", model: "", prompt: "", submitting: false, pending: null });
+  assert.deepEqual(pd.sharedPersonaCreateDraft, { open: false, name: "", model: "", prompt: "", submitting: false, pending: null, error: "" });
   assert.deepEqual(pd.sharedPersonaCreateOutcome, { version: 0, config: null, personaId: "", notice: "" });
+});
+
+test("创建待核对记录按实际提交内容更新，只有名称、模型与正文都一致才核销", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const first = { revision: "r0", name: "丙", model: "chat", prompt: "模板", knownIds: ["one", "two"] };
+  // 内容相同的重试沿用首次提交的配置版本与提交前列表。
+  const same = pd.pendingForSubmit(first, { revision: "r1", name: " 丙 ", model: "chat", prompt: "模板", knownIds: ["one", "two", "丁"] });
+  assert.equal(same.revision, "r0");
+  assert.deepEqual(same.knownIds, ["one", "two"]);
+  // 用户改了正文再提交，就按新内容记录，核实与重试都针对这一版。
+  const changed = pd.pendingForSubmit(first, { revision: "r1", name: "丙", model: "chat", prompt: "第二版", knownIds: ["one", "two"] });
+  assert.equal(changed.revision, "r1");
+  assert.equal(changed.prompt, "第二版");
+  // 失败分类：409 核实，5xx 与网络中断保留待核对，其余 4xx 明确未写入。
+  assert.equal(pd.createFailureAction(409), "verify");
+  assert.equal(pd.createFailureAction(0), "keep");
+  assert.equal(pd.createFailureAction(504), "keep");
+  assert.equal(pd.createFailureAction(400), "clear");
+  assert.equal(pd.createFailureAction(403), "clear");
+  // 另一窗口用同一模板新建的其他人格（名称不同）不足以核销本窗口的草稿。
+  assert.equal(pd.matchesPendingCreate({ name: "丁", model: "chat" }, "模板", first), false);
+  assert.equal(pd.matchesPendingCreate({ name: "丙", model: "chat" }, "模板", first), true);
+  assert.equal(pd.matchesPendingCreate({ name: "丙", model: "other" }, "模板", first), false);
+  assert.equal(pd.matchesPendingCreate({ name: "丙", model: "chat" }, "别的正文", first), false);
+});
+
+test("AI 商店权限：待处理判定、状态文案与授权查找表", async () => {
+  const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
+  const now = 1000;
+  const request = { requestId: "x", plugin: "p", pluginVersion: "1", action: "install", id: "a", version: "2", source: "official", name: "A", status: "pending", message: "", expiresAt: 2000, steps: [] };
+  assert.equal(market.marketRequestPending(request, now), true);
+  assert.equal(market.marketRequestPending({ ...request, expiresAt: 500 }, now), false);
+  assert.equal(market.marketRequestStatus({ ...request, expiresAt: 500 }, now), "已过期");
+  assert.equal(market.marketRequestStatus({ ...request, status: "applied" }, now), "已完成");
+  const grants = market.marketGrants({ revision: "r", plugins: [{ id: "p", name: "P", version: "1", install: true, update: false }], requests: [] });
+  assert.equal(grants.get("p")?.install, true);
+  assert.equal(grants.get("missing"), undefined);
+  assert.equal(market.marketActionLabels.install, "安装");
 });
 

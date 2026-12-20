@@ -29,6 +29,7 @@ const paths: Record<string, string> = {
   plus: "M12 5v14M5 12h14",
   alert: "M12 4l9 16H3zM12 10v4M12 17v.5",
   spark: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z",
+  trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6",
 }
 
 const props = withDefaults(defineProps<{ name: string; class?: string }>(), { class: "" })

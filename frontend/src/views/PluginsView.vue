@@ -15,7 +15,16 @@ import CardFooter from '@/components/ui/CardFooter.vue'
 import CardHeader from '@/components/ui/CardHeader.vue'
 import CardTitle from '@/components/ui/CardTitle.vue'
 import Icon from '@/components/ui/Icon.vue'
+import Select from '@/components/ui/Select.vue'
 import { api, post } from '@/lib/api'
+import {
+  marketActionLabels,
+  marketplaceTab,
+  marketRequestPending,
+  marketRequestStatus,
+  type MarketPermissionRequest,
+  type MarketPermissionView,
+} from '@/lib/marketplace'
 import { navigate, navigateHash } from '@/lib/router'
 
 type CatalogCommunityEntry = {
@@ -277,6 +286,105 @@ async function act(plugin: any, action: "start" | "stop" | "reload") {
   }
 }
 
+// ---- AI 商店权限：沿用主干 /api/marketplace 的按插件授权与逐次确认流程 ----
+const marketOpen = ref(false)
+const marketLoading = ref(false)
+const marketBusy = ref('')
+const marketError = ref('')
+const marketNotice = ref('')
+const marketView = ref<MarketPermissionView | null>(null)
+const marketDrafts = ref<Record<string, { install: boolean; update: boolean }>>({})
+const marketReview = ref<{ request: MarketPermissionRequest; approve: boolean } | null>(null)
+
+function syncMarketDrafts(view: MarketPermissionView | null) {
+  const drafts: Record<string, { install: boolean; update: boolean }> = {}
+  for (const plugin of view?.plugins ?? []) {
+    drafts[plugin.id] = { install: plugin.install === true, update: plugin.update === true }
+  }
+  marketDrafts.value = drafts
+}
+
+async function loadMarketplace() {
+  if (marketLoading.value) return
+  marketLoading.value = true
+  marketError.value = ''
+  try {
+    const view = await api<MarketPermissionView>('/api/marketplace')
+    marketView.value = view
+    syncMarketDrafts(view)
+  } catch (caught: any) {
+    marketError.value = String(caught?.message ?? '无法读取 AI 商店权限')
+  } finally {
+    marketLoading.value = false
+  }
+}
+
+function toggleMarketplace() {
+  marketOpen.value = !marketOpen.value
+  if (marketOpen.value) void loadMarketplace()
+}
+
+function marketDraftFor(pluginId: string) {
+  return marketDrafts.value[pluginId] ?? { install: false, update: false }
+}
+
+function setMarketDraft(pluginId: string, key: 'install' | 'update', value: string) {
+  const current = marketDraftFor(pluginId)
+  marketDrafts.value = {
+    ...marketDrafts.value,
+    [pluginId]: { ...current, [key]: value === 'allow' },
+  }
+}
+
+async function saveMarketPermission(pluginId: string) {
+  const view = marketView.value
+  const plugin = view?.plugins.find((item) => item.id === pluginId)
+  if (!plugin || !view || !marketplaceTab || marketBusy.value) return
+  const draft = marketDraftFor(pluginId)
+  marketBusy.value = 'save:' + pluginId
+  marketError.value = ''
+  marketNotice.value = ''
+  try {
+    const next = await post<MarketPermissionView>('/api/marketplace/settings', {
+      tab: marketplaceTab,
+      plugin: pluginId,
+      version: plugin.version,
+      install: draft.install,
+      update: draft.update,
+      revision: view.revision,
+    })
+    marketView.value = next
+    syncMarketDrafts(next)
+    marketNotice.value = '已保存「' + (plugin.name || pluginId) + '」的 AI 商店权限。'
+  } catch (caught: any) {
+    marketError.value = String(caught?.message ?? '保存权限失败')
+  } finally {
+    marketBusy.value = ''
+  }
+}
+
+async function decideMarketRequest(requestId: string, approve: boolean) {
+  if (!marketplaceTab || marketBusy.value) return
+  marketBusy.value = 'decide:' + requestId
+  marketError.value = ''
+  marketNotice.value = ''
+  try {
+    const next = await post<MarketPermissionView>('/api/marketplace/decide', {
+      tab: marketplaceTab,
+      requestId,
+      approve,
+    })
+    marketView.value = next
+    syncMarketDrafts(next)
+    marketReview.value = null
+    marketNotice.value = approve ? '已确认本次申请，正在执行。' : '已拒绝本次申请，原有权限设置保持不变。'
+  } catch (caught: any) {
+    marketError.value = String(caught?.message ?? '处理申请失败')
+  } finally {
+    marketBusy.value = ''
+  }
+}
+
 onMounted(() => {
   void loadCommunityIcons()
 })
@@ -300,6 +408,163 @@ onMounted(() => {
   <p v-if="failure" role="alert" class="mb-4 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">
     {{ failure }}
   </p>
+
+  <section class="@container mb-6">
+    <Card>
+      <CardHeader>
+        <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0">
+            <CardTitle>AI 商店权限</CardTitle>
+            <CardDescription>
+              按申请插件分别设置自主安装与自主更新授权；默认每次确认。AI 商店的申请在这里查看并处理，手动插件商店保持不变。
+            </CardDescription>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            :aria-expanded="marketOpen"
+            @click="toggleMarketplace"
+          >
+            <Icon name="lock" />{{ marketOpen ? '收起权限面板' : 'AI 商店权限' }}
+            <span
+              v-if="marketView?.requests?.filter((item) => marketRequestPending(item)).length"
+              class="ml-1 rounded-full bg-destructive px-1.5 text-[11px] leading-4 text-white tabular-nums"
+            >{{ marketView.requests.filter((item) => marketRequestPending(item)).length }}</span>
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent v-if="marketOpen" class="grid gap-4">
+        <p v-if="marketError" role="alert" class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">
+          {{ marketError }}
+        </p>
+        <p v-if="marketNotice" role="status" class="rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-foreground">
+          {{ marketNotice }}
+        </p>
+        <p v-if="marketLoading" class="text-xs text-muted-foreground">正在读取商店权限…</p>
+        <template v-else-if="marketView">
+          <div class="grid gap-2">
+            <p class="text-[13px] font-medium">待处理申请</p>
+            <p v-if="!marketView.requests.length" class="text-xs text-muted-foreground">当前没有商店申请。</p>
+            <ul v-else class="grid gap-2">
+              <li
+                v-for="request in marketView.requests"
+                :key="request.requestId"
+                class="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border px-3 py-2.5"
+              >
+                <div class="min-w-0 grid gap-0.5 text-xs">
+                  <p class="text-[13px] font-medium text-foreground">
+                    {{ marketActionLabels[request.action] || request.action }}「{{ request.name }}」v{{ request.version }}
+                    <span class="font-mono text-[11px] text-muted-foreground">{{ request.id }}</span>
+                  </p>
+                  <p class="text-muted-foreground">
+                    申请方 {{ request.plugin }} v{{ request.pluginVersion }} · {{ request.source === 'official' ? '官方' : '社区' }}
+                  </p>
+                  <p v-if="marketRequestPending(request)" class="text-muted-foreground">
+                    请在 {{ new Date(request.expiresAt).toLocaleString() }} 前处理
+                  </p>
+                  <p v-else-if="request.message" class="text-muted-foreground break-all">{{ request.message }}</p>
+                </div>
+                <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <template v-if="marketRequestPending(request)">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      :disabled="marketBusy !== ''"
+                      @click="decideMarketRequest(request.requestId, false)"
+                    >拒绝</Button>
+                    <Button
+                      size="sm"
+                      :disabled="marketBusy !== ''"
+                      @click="marketReview = { request, approve: true }"
+                    >查看并确认</Button>
+                  </template>
+                  <Badge v-else :variant="request.status === 'applied' ? 'success' : request.status === 'failed' ? 'destructive' : 'outline'">
+                    {{ marketRequestStatus(request) }}
+                  </Badge>
+                </div>
+              </li>
+            </ul>
+          </div>
+
+          <div v-if="marketReview" class="rounded-lg border border-warning/30 bg-warning-soft/40 px-3 py-2.5 text-xs leading-relaxed">
+            <p class="font-medium text-foreground">
+              确认执行：{{ marketActionLabels[marketReview.request.action] || marketReview.request.action }}
+              「{{ marketReview.request.name }}」v{{ marketReview.request.version }}（{{ marketReview.request.id }}）
+            </p>
+            <p class="mt-1 text-muted-foreground">
+              申请方 {{ marketReview.request.plugin }} v{{ marketReview.request.pluginVersion }}。安装会启用新插件，更新可能重启插件；只批准这一次操作，保留原有权限设置。
+            </p>
+            <ol v-if="marketReview.request.steps?.length" class="mt-1 list-decimal pl-5 text-muted-foreground">
+              <li v-for="step in marketReview.request.steps" :key="step.id + ':' + step.action">
+                {{ marketActionLabels[step.action] || step.action }} {{ step.name }} v{{ step.version }}（{{ step.id }}）
+              </li>
+            </ol>
+            <div class="mt-2 flex flex-wrap items-center gap-1.5">
+              <Button size="sm" :disabled="marketBusy !== ''" @click="decideMarketRequest(marketReview.request.requestId, marketReview.approve)">
+                {{ marketBusy.startsWith('decide:') ? '正在处理…' : '仅允许这一次' }}
+              </Button>
+              <Button variant="ghost" size="sm" :disabled="marketBusy !== ''" @click="marketReview = null">取消</Button>
+            </div>
+          </div>
+
+          <div class="grid gap-2">
+            <p class="text-[13px] font-medium">各插件权限</p>
+            <p v-if="!marketView.plugins.length" class="text-xs text-muted-foreground">
+              没有可授权的已启用插件。只有已启用且非内置的插件才能代表 AI 操作商店。
+            </p>
+            <ul v-else class="grid gap-2">
+              <li
+                v-for="plugin in marketView.plugins"
+                :key="plugin.id"
+                class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5"
+              >
+                <div class="min-w-0 grid gap-0.5 text-xs">
+                  <p class="text-[13px] font-medium text-foreground">
+                    {{ plugin.name || plugin.id }}
+                    <span class="font-mono text-[11px] text-muted-foreground">v{{ plugin.version }} · {{ plugin.id }}</span>
+                  </p>
+                  <p class="text-muted-foreground">
+                    未授权时每次操作都需要确认；申请方升级后需重新授权。
+                  </p>
+                </div>
+                <div class="flex flex-wrap items-end gap-2">
+                  <label class="grid gap-1 text-[11px] text-muted-foreground">
+                    自主安装
+                    <Select
+                      :model-value="marketDraftFor(plugin.id).install ? 'allow' : 'confirm'"
+                      :disabled="marketBusy !== ''"
+                      class="h-8 w-32"
+                      @update:model-value="(value: string) => setMarketDraft(plugin.id, 'install', value)"
+                    >
+                      <option value="confirm">每次确认</option>
+                      <option value="allow">允许自动执行</option>
+                    </Select>
+                  </label>
+                  <label class="grid gap-1 text-[11px] text-muted-foreground">
+                    自主更新
+                    <Select
+                      :model-value="marketDraftFor(plugin.id).update ? 'allow' : 'confirm'"
+                      :disabled="marketBusy !== ''"
+                      class="h-8 w-32"
+                      @update:model-value="(value: string) => setMarketDraft(plugin.id, 'update', value)"
+                    >
+                      <option value="confirm">每次确认</option>
+                      <option value="allow">允许自动执行</option>
+                    </Select>
+                  </label>
+                  <Button
+                    size="sm"
+                    :disabled="marketBusy !== ''"
+                    @click="saveMarketPermission(plugin.id)"
+                  >{{ marketBusy === 'save:' + plugin.id ? '保存中…' : '保存权限' }}</Button>
+                </div>
+              </li>
+            </ul>
+          </div>
+        </template>
+      </CardContent>
+    </Card>
+  </section>
 
   <section class="@container">
     <div v-if="pluginGroups.length" class="grid grid-cols-1 gap-4 @xl:grid-cols-2 @5xl:grid-cols-3">

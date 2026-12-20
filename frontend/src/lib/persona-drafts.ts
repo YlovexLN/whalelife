@@ -23,7 +23,7 @@ export const sharedPersonaSelection: { id: string } = { id: '' }
 
 /** 一次提交后未收到明确响应的创建尝试：回执丢失或切页后用来核实是否已写入。 */
 export interface PersonaCreatePending {
-  /** 首次提交时使用的配置版本；重试沿用它，配置已变时由主干返回 409。 */
+  /** 本次提交使用的配置版本；内容相同的重试沿用它，配置已变时由主干返回 409。 */
   revision: string
   name: string
   model: string | null
@@ -42,6 +42,8 @@ export interface PersonaCreateDraftState {
   submitting: boolean
   /** 结果不明确（如网络中断）的提交：核实前不重复写入。 */
   pending: PersonaCreatePending | null
+  /** 最近一次创建失败的原因：共享保存，切页重建后的表单仍能看到真实错误。 */
+  error: string
 }
 export const sharedPersonaCreateDraft: PersonaCreateDraftState = {
   open: false,
@@ -50,7 +52,11 @@ export const sharedPersonaCreateDraft: PersonaCreateDraftState = {
   prompt: '',
   submitting: false,
   pending: null,
+  error: '',
 }
+
+/** 最近一次提示（如「上次创建已完成，已载入新人格」）：切页重建后仍然可见，直到用户再次操作。 */
+export const sharedPersonaNotice: { text: string } = { text: '' }
 
 /** 创建成功结果（供在途请求完成后已经重新挂载的人格页同步列表、配置版本与提示）。 */
 export const sharedPersonaCreateOutcome: {
@@ -73,4 +79,47 @@ export function draftConfigRevisionFor(existing: PersonaDraftState | undefined, 
 /** 草稿的正文版本同理保留首次形成草稿时的基线。 */
 export function draftPromptRevisionFor(existing: PersonaDraftState | undefined, current: string): string {
   return existing?.promptRevision ?? current
+}
+
+export interface CreateSubmission {
+  name: string
+  model: string | null
+  prompt: string
+}
+
+/** 两次提交是否提交了完全相同的内容（名称按去空白比较）。 */
+export function sameCreateSubmission(a: CreateSubmission, b: CreateSubmission): boolean {
+  return a.name.trim() === b.name.trim() && (a.model ?? null) === (b.model ?? null) && a.prompt === b.prompt
+}
+
+/**
+ * 决定本次提交沿用哪份待核对记录。
+ * 内容与上次相同：沿用旧记录的配置版本与提交前列表，写入已发生时主干返回 409，绝不重复创建。
+ * 内容已修改：换成本次提交的记录（版本取当前列表快照），核实与重试都按真正提交的这一版内容进行。
+ */
+export function pendingForSubmit(
+  existing: PersonaCreatePending | null,
+  next: PersonaCreatePending,
+): PersonaCreatePending {
+  if (existing && sameCreateSubmission(existing, next)) return existing
+  return next
+}
+
+/** 提交失败后如何处理待核对记录：409 交给核实，5xx 与网络中断视为结果未知，其余 4xx 明确未写入。 */
+export function createFailureAction(status: number): 'verify' | 'keep' | 'clear' {
+  if (status === 409) return 'verify'
+  if (status === 0 || status >= 500) return 'keep'
+  return 'clear'
+}
+
+/** 候选人格是否就是这次提交写入的那一份：名称、模型与正文都要一致，仅模板相同不足以核销。 */
+export function matchesPendingCreate(
+  candidate: { name?: unknown; model?: unknown },
+  prompt: string,
+  pending: CreateSubmission,
+): boolean {
+  const name = typeof candidate?.name === 'string' ? candidate.name.trim() : ''
+  if (!name || name !== pending.name.trim()) return false
+  const model = typeof candidate?.model === 'string' ? candidate.model : null
+  return model === (pending.model ?? null) && prompt === pending.prompt
 }

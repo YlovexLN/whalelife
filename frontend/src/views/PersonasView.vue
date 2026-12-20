@@ -23,11 +23,16 @@ import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import { navigate } from '@/lib/router'
 import {
+  createFailureAction,
   draftConfigRevisionFor,
   draftPromptRevisionFor,
+  matchesPendingCreate,
+  pendingForSubmit,
+  sameCreateSubmission,
   sharedPersonaCreateDraft,
   sharedPersonaCreateOutcome,
   sharedPersonaDrafts,
+  sharedPersonaNotice,
   sharedPersonaSelection,
   type PersonaCreatePending,
   type PersonaDraftState,
@@ -74,6 +79,8 @@ const loading = ref(true)
 const loadingPrompt = ref(false)
 const saving = ref(false)
 const testingSession = ref(false)
+const deleteConfirm = ref(false)
+const deleting = ref(false)
 const error = ref('')
 const notice = ref('')
 
@@ -82,13 +89,19 @@ const createDraft = reactive(sharedPersonaCreateDraft)
 // 创建成功的结果也放模块级共享：请求在切页后完成时，当前重新挂载的页面仍能同步列表、配置版本与选中项。
 const createOutcome = reactive(sharedPersonaCreateOutcome)
 let appliedOutcomeVersion = createOutcome.version
+// 提示也放模块级共享：创建结果在切页后才到达时，返回本页仍能看到「上次创建已完成」等说明。
+const sharedNotice = sharedPersonaNotice
+function setNotice(text: string) {
+  notice.value = text
+  sharedNotice.text = text
+}
 
 function applyCreateOutcome() {
   error.value = ''
   if (createOutcome.config) applyConfigSnapshot(createOutcome.config)
   else void loadConfig()
   if (createOutcome.personaId) selectPersona(createOutcome.personaId)
-  if (createOutcome.notice) notice.value = createOutcome.notice
+  if (createOutcome.notice) setNotice(createOutcome.notice)
   emit('refresh')
 }
 
@@ -315,6 +328,9 @@ async function loadPrompt(id: string) {
 }
 
 function selectPersona(id: string) {
+  // 切换编辑对象时清掉上一条提示；创建结果随后会用 setNotice 重新写上。
+  notice.value = ''
+  sharedNotice.text = ''
   selectedId.value = id
   sharedPersonaSelection.id = id
 }
@@ -323,7 +339,7 @@ watch(selectedId, (id, previousId) => {
   // 先把上一个人格的未保存修改收进草稿表（同时保持编辑锁），再切换。
   if (previousId && previousId !== id) syncLoadedDraft()
   reloadConfirm.value = false
-  notice.value = ''
+  deleteConfirm.value = false
   void loadPrompt(id)
 })
 
@@ -360,7 +376,13 @@ async function saveSelected(activate: boolean) {
   }
   saving.value = true
   error.value = ''
-  notice.value = ''
+  setNotice('')
+  // 记下这次真正提交的内容：回执到达时用它判断表单是否已被用户改过。
+  const submitted = {
+    name: trimmedName,
+    model: editModel.value || null,
+    prompt: prompt.value,
+  }
   try {
     const result = await post<any>('/api/persona/config', {
       id: targetId,
@@ -371,14 +393,36 @@ async function saveSelected(activate: boolean) {
       configRevision: configRevision.value,
       activate,
     })
-    discardDraft(targetId)
+    // 列表与当前聊天人格标记始终按服务端最新快照刷新：即使用户已切到别的人格，也要看到真实启用状态。
+    if (result?.config) applyConfigSnapshot(result.config)
+    else void loadConfig()
+    // 用户在这次保存之后又写了新内容（可能发生在切页重建后的表单里）：保留新输入，不按旧回执清稿。
+    const newerInput =
+      loadedPersonaId.value === targetId &&
+      (editName.value.trim() !== submitted.name ||
+        (editModel.value || null) !== submitted.model ||
+        prompt.value !== submitted.prompt)
+    const draft = personaDrafts.get(targetId)
+    const draftIsNewer =
+      !!draft &&
+      (draft.name.trim() !== submitted.name ||
+        (draft.model || null) !== submitted.model ||
+        draft.prompt !== submitted.prompt)
+    if (!draftIsNewer) discardDraft(targetId)
     if (selectedId.value !== targetId) return
-    if (result?.config) {
-      applyConfigSnapshot(result.config)
-      configRevision.value = String(result.config.revision ?? '')
+    if (draftIsNewer) {
+      // 表单里是更新的内容：只更新基线版本，保留用户输入，交给下一次保存。
+      configRevision.value = String(result?.config?.revision ?? configRevision.value)
+      const savedPersona = result?.persona
+      if (savedPersona && loadedPersonaId.value === targetId) {
+        promptRevision.value = String(savedPersona.revision ?? promptRevision.value)
+      }
+      emit('refresh')
+      return
     }
+    if (!newerInput && result?.config) configRevision.value = String(result.config.revision ?? '')
     const savedPersona = result?.persona
-    if (savedPersona) {
+    if (savedPersona && !newerInput) {
       editName.value = String(savedPersona.name ?? trimmedName)
       editModel.value = typeof savedPersona.model === 'string' ? savedPersona.model : ''
       prompt.value = String(savedPersona.prompt ?? prompt.value)
@@ -386,17 +430,67 @@ async function saveSelected(activate: boolean) {
       originalModel.value = editModel.value
       originalPrompt.value = prompt.value
       promptRevision.value = String(savedPersona.revision ?? promptRevision.value)
-    } else {
+    } else if (!newerInput) {
       await reloadSelected()
     }
-    notice.value = activate
-      ? '已保存并启用「' + editName.value + '」，继续使用当前会话。'
-      : '人格配置已保存。'
+    setNotice(
+      activate
+        ? '已保存并启用「' + editName.value + '」，继续使用当前会话。'
+        : '人格配置已保存。',
+    )
     emit('refresh')
   } catch (caught: any) {
     error.value = caught?.status === 409 ? '人格或配置已变化，当前输入尚未丢弃；请确认后在「重新读取」中放弃修改并载入最新内容。' : String(caught?.message ?? '保存失败')
   } finally {
     saving.value = false
+  }
+}
+
+function canDeleteSelected() {
+  return (
+    !!selected.value &&
+    selected.value.id !== activePersona.value &&
+    personas.value.length > 1 &&
+    !dirty.value &&
+    !saving.value &&
+    !deleting.value &&
+    promptReady.value
+  )
+}
+
+function requestDeleteSelected() {
+  if (!canDeleteSelected()) {
+    if (selected.value?.id === activePersona.value) error.value = '请先启用其他人格，再删除当前聊天人格。'
+    else if (personas.value.length <= 1) error.value = '至少保留一个人格，请先新建并启用其他人格。'
+    else if (dirty.value) error.value = '请先保存或放弃该人格的修改，再删除。'
+    return
+  }
+  error.value = ''
+  deleteConfirm.value = true
+}
+
+async function performDelete() {
+  const target = selected.value
+  if (!target || deleting.value || !canDeleteSelected()) return
+  deleting.value = true
+  error.value = ''
+  try {
+    const nextConfig = await post<any>('/api/persona/delete', {
+      id: target.id,
+      revision: promptRevision.value,
+      configRevision: String(config.value?.revision ?? ''),
+      confirmed: true,
+    })
+    deleteConfirm.value = false
+    discardDraft(target.id)
+    applyConfigSnapshot(nextConfig)
+    selectPersona(String(nextConfig?.activePersona ?? ''))
+    setNotice('已删除人格「' + (target.name || target.id) + '」，聊天记录和记忆已保留。')
+    emit('refresh')
+  } catch (caught: any) {
+    error.value = String(caught?.message ?? '删除人格失败')
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -420,14 +514,16 @@ async function startTestSession() {
 }
 
 function draftMatchesPending(pending: PersonaCreatePending) {
-  return (
-    createDraft.name.trim() === pending.name &&
-    (createDraft.model || null) === pending.model &&
-    createDraft.prompt === pending.prompt
+  return sameCreateSubmission(
+    { name: createDraft.name, model: createDraft.model || null, prompt: createDraft.prompt },
+    pending,
   )
 }
 
-/** 核实一次结果不明确的创建是否已写入：只认提交后新出现、模型与正文都与提交一致的人格。 */
+/**
+ * 核实一次结果不明确的创建是否已写入：只认提交后新出现、名称、模型与正文都与本次提交一致的人格。
+ * 另一窗口用相同模板新建的其他人格名称不同，不能拿来核销本窗口的草稿。
+ */
 async function verifyPendingCreate(
   pending: PersonaCreatePending,
 ): Promise<'created' | 'not-created' | 'changed' | 'unavailable'> {
@@ -447,11 +543,12 @@ async function verifyPendingCreate(
   let matchedId = ''
   let detailFailed = false
   for (const candidate of candidates) {
+    // 名称或模型与本次提交不一致：不是这次新建写入的人格（例如另一窗口用相同模板新建的），无需读取正文。
+    if (String(candidate?.name ?? '').trim() !== pending.name.trim()) continue
+    if ((typeof candidate.model === 'string' ? candidate.model : null) !== pending.model) continue
     try {
       const detail = await api<any>('/api/persona?id=' + encodeURIComponent(String(candidate.id)))
-      if (String(detail?.prompt ?? '') !== pending.prompt) continue
-      const model = typeof candidate.model === 'string' ? candidate.model : null
-      if (model !== pending.model) continue
+      if (!matchesPendingCreate(candidate, String(detail?.prompt ?? ''), pending)) continue
       matchedId = String(candidate.id)
       break
     } catch {
@@ -470,8 +567,9 @@ async function verifyPendingCreate(
       createDraft.prompt = ''
     }
     createDraft.pending = null
+    createDraft.error = ''
     selectPersona(matchedId)
-    notice.value = '上次创建已完成，已载入新人格。'
+    setNotice('上次创建已完成，已载入新人格。')
     emit('refresh')
     // 核实可能发生在已卸载的旧页面里：广播结果，让当前挂载的页面同步列表、版本与选中项。
     appliedOutcomeVersion = createOutcome.version + 1
@@ -492,10 +590,10 @@ async function runPendingVerification() {
   verifyingPending = true
   try {
     const verified = await verifyPendingCreate(pending)
-    if (verified === 'created') error.value = ''
-    else if (verified === 'not-created') error.value = '上次创建未写入，已保留输入，可重新创建。'
-    else if (verified === 'changed') error.value = '配置已变化，已载入最新内容；请确认后再次创建。'
-    else error.value = '暂时无法核实上次创建是否成功，已保留当前输入；请稍后再试。'
+    if (verified === 'created') setCreateError('')
+    else if (verified === 'not-created') setCreateError('上次创建未写入，已保留输入，可重新创建。')
+    else if (verified === 'changed') setCreateError('配置已变化，已载入最新内容；请确认后再次创建。')
+    else setCreateError('暂时无法核实上次创建是否成功，已保留当前输入；请稍后再试。')
   } finally {
     verifyingPending = false
   }
@@ -508,27 +606,40 @@ watch(
   },
 )
 
+// 创建失败的原因写在共享状态里：请求由已卸载的旧页面发起时，返回后的表单也要显示这次失败。
+watch(
+  () => createDraft.error,
+  (text) => {
+    error.value = text
+  },
+)
+
+/** 新建表单的错误同时写共享状态：切页重建后的表单仍能看到这次失败的真实原因。 */
+function setCreateError(text: string) {
+  createDraft.error = text
+  error.value = text
+}
+
 async function createPersona() {
   if (!config.value || !createDraft.name.trim() || saving.value || createDraft.submitting) return
   saving.value = true
   createDraft.submitting = true
-  error.value = ''
-  notice.value = ''
+  setCreateError('')
+  setNotice('')
   const submitted = {
     name: createDraft.name.trim(),
     model: createDraft.model || null,
     prompt: createDraft.prompt,
   }
-  // 结果不明确的提交保留首次使用的配置版本与提交前列表；重试沿用该版本，配置被写入后主干返回 409，绝不重复创建。
-  if (!createDraft.pending) {
-    createDraft.pending = {
-      revision: String(config.value.revision ?? ''),
-      name: submitted.name,
-      model: submitted.model,
-      prompt: submitted.prompt,
-      knownIds: personas.value.map((item: any) => String(item.id)),
-    }
-  }
+  // 待核对记录跟着实际提交的内容走：内容没变才沿用旧版本，配置被写入后主干返回 409，绝不重复创建；
+  // 用户改了正文再提交，就按这一版内容重新记录，核实与重试都针对真正提交的内容。
+  createDraft.pending = pendingForSubmit(createDraft.pending, {
+    revision: String(config.value.revision ?? ''),
+    name: submitted.name,
+    model: submitted.model,
+    prompt: submitted.prompt,
+    knownIds: personas.value.map((item: any) => String(item.id)),
+  })
   const pending = createDraft.pending
   try {
     const result = await post<any>('/api/persona/config', {
@@ -558,7 +669,7 @@ async function createPersona() {
       await loadConfig()
     }
     if (result?.persona?.id) selectPersona(result.persona.id)
-    notice.value = '新人格已创建。'
+    setNotice('新人格已创建。')
     emit('refresh')
     // 请求可能由已卸载的旧页面发起：广播结果，让当前重新挂载的人格页同步列表、配置版本与提示。
     appliedOutcomeVersion = createOutcome.version + 1
@@ -569,16 +680,21 @@ async function createPersona() {
   } catch (caught: any) {
     createDraft.submitting = false
     const status = typeof caught?.status === 'number' ? caught.status : 0
-    if (status === 409 && createDraft.pending) {
+    const action = createFailureAction(status)
+    if (action === 'verify' && createDraft.pending) {
       await runPendingVerification()
       return
     }
-    if (status > 0) createDraft.pending = null
-    error.value = status === 409
-      ? '配置已变化，请刷新后重试。'
-      : status > 0
-        ? String(caught?.message ?? '创建失败')
-        : '创建请求未收到响应，结果未知；已保留输入，重试或返回本页时会先核实是否已写入。'
+    // 明确未写入（4xx）才清掉待核对记录；5xx 与网络中断可能是主干已写入而回执丢失，保留记录等核实。
+    if (action === 'clear') createDraft.pending = null
+    if (action === 'verify') setCreateError('配置已变化，请刷新后重试。')
+    else if (action === 'keep')
+      setCreateError(
+        status > 0
+          ? '创建请求返回 ' + status + '，结果暂时未知；已保留输入，重试或返回本页时会先核实是否已写入。'
+          : '创建请求未收到响应，结果未知；已保留输入，重试或返回本页时会先核实是否已写入。',
+      )
+    else setCreateError(String(caught?.message ?? '创建失败'))
   } finally {
     saving.value = false
   }
@@ -954,9 +1070,9 @@ function nextTransfer() {
         for (const draft of personaDrafts.values()) {
           if (draft.configRevision === transferBaseConfigRevision) draft.configRevision = latestRevision
         }
-        notice.value = '已创建新人格，当前聊天人格保持不变。'
+        setNotice('已创建新人格，当前聊天人格保持不变。')
       } else {
-        notice.value = '已创建新人格；期间配置有其他修改，未保存的草稿仍保留，保存时会提示冲突。'
+        setNotice('已创建新人格；期间配置有其他修改，未保存的草稿仍保留，保存时会提示冲突。')
       }
       emit('refresh')
     } catch {
@@ -979,6 +1095,7 @@ onUnmounted(() => {
 
 onMounted(async () => {
   draftIds.value = new Set(personaDrafts.keys())
+  // 恢复离开前的失败原因：创建请求可能在本页卸载期间才返回。
   // 先记下离开前正在编辑的人格，避免 loadConfig 自动选回当前聊天人格并覆盖共享记忆。
   const remembered = sharedPersonaSelection.id
   const outcomeAtMount = appliedOutcomeVersion
@@ -994,6 +1111,8 @@ onMounted(async () => {
   // 离开前提交的创建若结果不明确，先核实是否已写入，避免同一次新建被原样重复提交；未写入则保留输入可正常重试。
   if (createDraft.pending && !createDraft.submitting) await runPendingVerification()
   await loadPrompt(selectedId.value)
+  // 提示最后恢复：创建结果可能在卸载期间到达，返回本页时仍要看得见。
+  if (sharedNotice.text) notice.value = sharedNotice.text
 })
 </script>
 
@@ -1105,6 +1224,18 @@ onMounted(async () => {
             @confirm="performReload"
             @cancel="reloadConfirm = false"
           />
+          <ConfirmBar
+            v-if="deleteConfirm"
+            tone="danger"
+            :busy="deleting"
+            :message="
+              '删除人格「' + (selected?.name || selected?.id || '') + '」？删除后无法在控制台撤销，已有聊天记录、记忆和人格原文文件都会保留。'
+            "
+            confirm-label="确认删除"
+            cancel-label="取消"
+            @confirm="performDelete"
+            @cancel="deleteConfirm = false"
+          />
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
           <p v-else-if="selected && !promptReady" class="text-xs text-muted-foreground">尚未读取到所选人格的正文，保存暂不可用；请点击「重新读取」。</p>
           <template v-else-if="selected">
@@ -1153,6 +1284,15 @@ onMounted(async () => {
               @click="startTestSession"
             >
               <Icon name="chat" />{{ testingSession ? '开启中…' : '新会话测试' }}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="text-destructive hover:text-destructive"
+              :disabled="saving || deleting || dirty || !promptReady || selected.id === activePersona || personas.length <= 1"
+              @click="requestDeleteSelected"
+            >
+              <Icon name="trash" />{{ deleting ? '删除中…' : '删除人格' }}
             </Button>
           </div>
           <div class="flex flex-wrap items-center gap-2">
