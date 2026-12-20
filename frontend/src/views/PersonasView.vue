@@ -26,8 +26,10 @@ import {
   draftConfigRevisionFor,
   draftPromptRevisionFor,
   sharedPersonaCreateDraft,
+  sharedPersonaCreateOutcome,
   sharedPersonaDrafts,
   sharedPersonaSelection,
+  type PersonaCreatePending,
   type PersonaDraftState,
 } from '@/lib/persona-drafts'
 import {
@@ -48,6 +50,14 @@ import {
 const emit = defineEmits<{ (event: 'refresh'): void }>()
 
 const config = ref<any>(null)
+let configRequestSeq = 0
+
+/** 应用较新的配置快照并使更早的读取响应失效，避免迟到响应覆盖刚创建后的列表与版本。 */
+function applyConfigSnapshot(data: any) {
+  configRequestSeq += 1
+  config.value = data
+}
+
 const selectedId = ref('')
 const editName = ref('')
 const editModel = ref('')
@@ -69,6 +79,27 @@ const notice = ref('')
 
 // 新建人格表单与“创建中”状态共用模块级响应式对象：站内切页重建后仍保留输入，并能识别进行中的创建，避免重复提交。
 const createDraft = reactive(sharedPersonaCreateDraft)
+// 创建成功的结果也放模块级共享：请求在切页后完成时，当前重新挂载的页面仍能同步列表、配置版本与选中项。
+const createOutcome = reactive(sharedPersonaCreateOutcome)
+let appliedOutcomeVersion = createOutcome.version
+
+function applyCreateOutcome() {
+  error.value = ''
+  if (createOutcome.config) applyConfigSnapshot(createOutcome.config)
+  else void loadConfig()
+  if (createOutcome.personaId) selectPersona(createOutcome.personaId)
+  if (createOutcome.notice) notice.value = createOutcome.notice
+  emit('refresh')
+}
+
+watch(
+  () => createOutcome.version,
+  () => {
+    if (createOutcome.version === appliedOutcomeVersion) return
+    appliedOutcomeVersion = createOutcome.version
+    applyCreateOutcome()
+  },
+)
 
 const personas = computed<any[]>(() => (Array.isArray(config.value?.personas) ? config.value.personas : []))
 const providers = computed<any[]>(() => (Array.isArray(config.value?.providers) ? config.value.providers : []))
@@ -201,19 +232,22 @@ function clearPromptForm() {
 }
 
 async function loadConfig() {
+  const seq = ++configRequestSeq
   loading.value = true
   error.value = ''
   try {
     const data = await api<any>('/api/model-config')
+    if (seq !== configRequestSeq) return
     config.value = data
     const list = Array.isArray(data?.personas) ? data.personas : []
     if (!selectedId.value || !list.some((item: any) => item.id === selectedId.value)) {
       selectedId.value = data?.activePersona || list[0]?.id || ''
     }
   } catch (caught: any) {
+    if (seq !== configRequestSeq) return
     error.value = String(caught?.message ?? '无法读取人格列表')
   } finally {
-    loading.value = false
+    if (seq === configRequestSeq) loading.value = false
   }
 }
 
@@ -340,7 +374,7 @@ async function saveSelected(activate: boolean) {
     discardDraft(targetId)
     if (selectedId.value !== targetId) return
     if (result?.config) {
-      config.value = result.config
+      applyConfigSnapshot(result.config)
       configRevision.value = String(result.config.revision ?? '')
     }
     const savedPersona = result?.persona
@@ -385,6 +419,95 @@ async function startTestSession() {
   }
 }
 
+function draftMatchesPending(pending: PersonaCreatePending) {
+  return (
+    createDraft.name.trim() === pending.name &&
+    (createDraft.model || null) === pending.model &&
+    createDraft.prompt === pending.prompt
+  )
+}
+
+/** 核实一次结果不明确的创建是否已写入：只认提交后新出现、模型与正文都与提交一致的人格。 */
+async function verifyPendingCreate(
+  pending: PersonaCreatePending,
+): Promise<'created' | 'not-created' | 'changed' | 'unavailable'> {
+  let latest: any
+  try {
+    latest = await api<any>('/api/model-config')
+  } catch {
+    return 'unavailable'
+  }
+  const latestRevision = String(latest?.revision ?? '')
+  // 配置版本未变：上次请求没有写入主干，保留输入与待核对提交，允许按原版本重试。
+  if (latestRevision === pending.revision) return 'not-created'
+  const known = new Set(pending.knownIds ?? [])
+  const candidates = (Array.isArray(latest?.personas) ? latest.personas : []).filter(
+    (item: any) => item && !known.has(String(item.id)),
+  )
+  let matchedId = ''
+  let detailFailed = false
+  for (const candidate of candidates) {
+    try {
+      const detail = await api<any>('/api/persona?id=' + encodeURIComponent(String(candidate.id)))
+      if (String(detail?.prompt ?? '') !== pending.prompt) continue
+      const model = typeof candidate.model === 'string' ? candidate.model : null
+      if (model !== pending.model) continue
+      matchedId = String(candidate.id)
+      break
+    } catch {
+      // 未能读取候选正文时无法确认是否属于本次创建
+      detailFailed = true
+    }
+  }
+  if (!matchedId && detailFailed) return 'unavailable'
+  // 更新列表快照；其他未保存草稿的配置基线不随此前移，保存时仍按旧版本触发 409 冲突保护。
+  applyConfigSnapshot(latest)
+  if (matchedId) {
+    if (draftMatchesPending(pending)) {
+      createDraft.open = false
+      createDraft.name = ''
+      createDraft.model = ''
+      createDraft.prompt = ''
+    }
+    createDraft.pending = null
+    selectPersona(matchedId)
+    notice.value = '上次创建已完成，已载入新人格。'
+    emit('refresh')
+    // 核实可能发生在已卸载的旧页面里：广播结果，让当前挂载的页面同步列表、版本与选中项。
+    appliedOutcomeVersion = createOutcome.version + 1
+    createOutcome.version = appliedOutcomeVersion
+    createOutcome.config = latest
+    createOutcome.personaId = matchedId
+    createOutcome.notice = notice.value
+    return 'created'
+  }
+  createDraft.pending = null
+  return 'changed'
+}
+
+let verifyingPending = false
+async function runPendingVerification() {
+  const pending = createDraft.pending
+  if (!pending || createDraft.submitting || verifyingPending) return
+  verifyingPending = true
+  try {
+    const verified = await verifyPendingCreate(pending)
+    if (verified === 'created') error.value = ''
+    else if (verified === 'not-created') error.value = '上次创建未写入，已保留输入，可重新创建。'
+    else if (verified === 'changed') error.value = '配置已变化，已载入最新内容；请确认后再次创建。'
+    else error.value = '暂时无法核实上次创建是否成功，已保留当前输入；请稍后再试。'
+  } finally {
+    verifyingPending = false
+  }
+}
+
+watch(
+  () => createDraft.submitting,
+  (submitting) => {
+    if (!submitting && createDraft.pending) void runPendingVerification()
+  },
+)
+
 async function createPersona() {
   if (!config.value || !createDraft.name.trim() || saving.value || createDraft.submitting) return
   saving.value = true
@@ -396,12 +519,23 @@ async function createPersona() {
     model: createDraft.model || null,
     prompt: createDraft.prompt,
   }
+  // 结果不明确的提交保留首次使用的配置版本与提交前列表；重试沿用该版本，配置被写入后主干返回 409，绝不重复创建。
+  if (!createDraft.pending) {
+    createDraft.pending = {
+      revision: String(config.value.revision ?? ''),
+      name: submitted.name,
+      model: submitted.model,
+      prompt: submitted.prompt,
+      knownIds: personas.value.map((item: any) => String(item.id)),
+    }
+  }
+  const pending = createDraft.pending
   try {
     const result = await post<any>('/api/persona/config', {
       name: submitted.name,
       model: submitted.model,
       prompt: submitted.prompt,
-      configRevision: config.value.revision,
+      configRevision: pending.revision,
       activate: false,
     })
     // 成功时只清理与本次提交一致的共享草稿；若用户已在别处改了表单，不覆盖新输入。
@@ -415,19 +549,36 @@ async function createPersona() {
       createDraft.model = ''
       createDraft.prompt = ''
     }
+    createDraft.pending = null
     createDraft.submitting = false
     if (result?.config) {
       // 只更新列表快照；不把新配置版本赋给其他未保存草稿（其基线版本保持不变，保存时由主干判 409）。
-      config.value = result.config
+      applyConfigSnapshot(result.config)
     } else {
       await loadConfig()
     }
-    if (result?.persona?.id) selectedId.value = result.persona.id
+    if (result?.persona?.id) selectPersona(result.persona.id)
     notice.value = '新人格已创建。'
     emit('refresh')
+    // 请求可能由已卸载的旧页面发起：广播结果，让当前重新挂载的人格页同步列表、配置版本与提示。
+    appliedOutcomeVersion = createOutcome.version + 1
+    createOutcome.version = appliedOutcomeVersion
+    createOutcome.config = result?.config ?? null
+    createOutcome.personaId = result?.persona?.id ? String(result.persona.id) : ''
+    createOutcome.notice = notice.value
   } catch (caught: any) {
     createDraft.submitting = false
-    error.value = caught?.status === 409 ? '配置已变化，请刷新后重试。' : String(caught?.message ?? '创建失败')
+    const status = typeof caught?.status === 'number' ? caught.status : 0
+    if (status === 409 && createDraft.pending) {
+      await runPendingVerification()
+      return
+    }
+    if (status > 0) createDraft.pending = null
+    error.value = status === 409
+      ? '配置已变化，请刷新后重试。'
+      : status > 0
+        ? String(caught?.message ?? '创建失败')
+        : '创建请求未收到响应，结果未知；已保留输入，重试或返回本页时会先核实是否已写入。'
   } finally {
     saving.value = false
   }
@@ -795,7 +946,7 @@ function nextTransfer() {
       const latest = await api<any>('/api/model-config')
       const latestRevision = String(latest?.revision ?? '')
       const before = config.value
-      config.value = latest
+      applyConfigSnapshot(latest)
       // 仅当导入前后没有其他窗口的修改（只新增了一个人格）时，才把旧草稿的配置版本推进；
       // 否则保留旧版本，让后续保存触发 409 并提示冲突，绝不覆盖别人刚保存的改名。
       if (result?.configRevision && latestRevision === result.configRevision && onlyPersonaAdded(before, latest)) {
@@ -830,10 +981,18 @@ onMounted(async () => {
   draftIds.value = new Set(personaDrafts.keys())
   // 先记下离开前正在编辑的人格，避免 loadConfig 自动选回当前聊天人格并覆盖共享记忆。
   const remembered = sharedPersonaSelection.id
+  const outcomeAtMount = appliedOutcomeVersion
   await loadConfig()
-  if (remembered && remembered !== selectedId.value && personas.value.some((item: any) => item.id === remembered)) {
+  if (appliedOutcomeVersion !== outcomeAtMount) {
+    // 挂载期间已收到切页后完成的创建结果：保留其选中的新人格，不被离开前的记忆覆盖。
+    if (createOutcome.personaId && selectedId.value !== createOutcome.personaId && personas.value.some((item: any) => item.id === createOutcome.personaId)) {
+      selectPersona(createOutcome.personaId)
+    }
+  } else if (remembered && remembered !== selectedId.value && personas.value.some((item: any) => item.id === remembered)) {
     selectedId.value = remembered
   }
+  // 离开前提交的创建若结果不明确，先核实是否已写入，避免同一次新建被原样重复提交；未写入则保留输入可正常重试。
+  if (createDraft.pending && !createDraft.submitting) await runPendingVerification()
   await loadPrompt(selectedId.value)
 })
 </script>

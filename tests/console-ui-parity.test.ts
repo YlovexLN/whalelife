@@ -526,6 +526,7 @@ test("人格草稿的配置与正文基线版本不随后续刷新或新建人�
   assert.equal(pd.draftConfigRevisionFor(existing, "r2"), "r0");
   assert.equal(pd.draftPromptRevisionFor(existing, "p2"), "p0");
   assert.equal(typeof pd.sharedPersonaDrafts.get, "function");
-  assert.deepEqual(pd.sharedPersonaCreateDraft, { open: false, name: "", model: "", prompt: "", submitting: false });
+  assert.deepEqual(pd.sharedPersonaCreateDraft, { open: false, name: "", model: "", prompt: "", submitting: false, pending: null });
+  assert.deepEqual(pd.sharedPersonaCreateOutcome, { version: 0, config: null, personaId: "", notice: "" });
 });
 
