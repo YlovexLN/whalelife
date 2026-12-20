@@ -21,6 +21,20 @@ export interface PersonaDraftState {
 export const sharedPersonaDrafts = new Map<string, PersonaDraftState>()
 export const sharedPersonaSelection: { id: string } = { id: '' }
 
+/** 尚未提交的新建人格表单：站内切页后保留，创建成功或用户显式清空后再清除。 */
+export interface PersonaCreateDraftState {
+  open: boolean
+  name: string
+  model: string
+  prompt: string
+}
+export const sharedPersonaCreateDraft: PersonaCreateDraftState = {
+  open: false,
+  name: '',
+  model: '',
+  prompt: '',
+}
+
 /** 草稿的配置版本始终保留首次形成草稿时的基线，不随后续列表刷新或新建人格自动前移。 */
 export function draftConfigRevisionFor(existing: PersonaDraftState | undefined, current: string): string {
   return existing?.configRevision ?? current

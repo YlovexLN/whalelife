@@ -25,6 +25,7 @@ import { navigate } from '@/lib/router'
 import {
   draftConfigRevisionFor,
   draftPromptRevisionFor,
+  sharedPersonaCreateDraft,
   sharedPersonaDrafts,
   sharedPersonaSelection,
   type PersonaDraftState,
@@ -66,10 +67,20 @@ const testingSession = ref(false)
 const error = ref('')
 const notice = ref('')
 
-const creating = ref(false)
-const newName = ref('')
-const newModel = ref('')
-const newPrompt = ref('')
+// 新建人格尚未提交时，面板与三个字段跨站内切页保留（旧版行为），显式重新打开后仍可找回输入。
+const creating = ref(sharedPersonaCreateDraft.open)
+const newName = ref(sharedPersonaCreateDraft.name)
+const newModel = ref(sharedPersonaCreateDraft.model)
+const newPrompt = ref(sharedPersonaCreateDraft.prompt)
+
+function syncCreateDraft() {
+  sharedPersonaCreateDraft.open = creating.value
+  sharedPersonaCreateDraft.name = newName.value
+  sharedPersonaCreateDraft.model = newModel.value
+  sharedPersonaCreateDraft.prompt = newPrompt.value
+}
+
+watch([creating, newName, newModel, newPrompt], syncCreateDraft)
 
 const personas = computed<any[]>(() => (Array.isArray(config.value?.personas) ? config.value.personas : []))
 const providers = computed<any[]>(() => (Array.isArray(config.value?.providers) ? config.value.providers : []))
@@ -113,6 +124,14 @@ const dirty = computed(
 const promptReady = computed(
   () => !!selected.value && loadedPersonaId.value === selectedId.value && !loadingPrompt.value,
 )
+
+// 列表已被其他窗口刷新、而当前表单仍是旧快照时提前提示差异；保存会命中 409 而不会覆盖别人。
+const formOutdated = computed(() => {
+  if (!selected.value || !promptReady.value) return false
+  const listName = String(selected.value.name ?? '')
+  const listModel = typeof selected.value.model === 'string' ? selected.value.model : ''
+  return listName !== originalName.value || listModel !== originalModel.value
+})
 
 // 按人格保留未保存草稿：草稿表为模块级共享，站内切换页面后仍保留；切换编辑对象不丢输入，另一窗口仍能收到未保存提醒。
 const personaDrafts = sharedPersonaDrafts
@@ -299,6 +318,8 @@ const reloadConfirm = ref(false)
 async function performReload() {
   reloadConfirm.value = false
   discardDraft(selectedId.value)
+  // 明确放弃后立刻清空旧表单：若先切页、后收到列表响应，卸载时的 syncLoadedDraft 不能把已放弃的输入写回草稿表。
+  clearPromptForm()
   await loadConfig()
   await loadPrompt(selectedId.value)
 }
@@ -389,6 +410,7 @@ async function createPersona() {
     newName.value = ''
     newModel.value = ''
     newPrompt.value = ''
+    syncCreateDraft()
     if (result?.config) {
       // 只更新列表快照；不把新配置版本赋给其他未保存草稿（其基线版本保持不变，保存时由主干判 409）。
       config.value = result.config
@@ -789,6 +811,7 @@ function nextTransfer() {
 onUnmounted(() => {
   // 站内切页不丢草稿与编辑锁：保存当前表单到共享草稿表；锁保留到保存/明确放弃为止。
   syncLoadedDraft()
+  syncCreateDraft()
   sharedPersonaSelection.id = selectedId.value
   transferGeneration += 1
   cancelTransferTicket()
@@ -799,8 +822,9 @@ onUnmounted(() => {
 
 onMounted(async () => {
   draftIds.value = new Set(personaDrafts.keys())
-  await loadConfig()
+  // 先记下离开前正在编辑的人格，避免 loadConfig 自动选回当前聊天人格并覆盖共享记忆。
   const remembered = sharedPersonaSelection.id
+  await loadConfig()
   if (remembered && remembered !== selectedId.value && personas.value.some((item: any) => item.id === remembered)) {
     selectedId.value = remembered
   }
@@ -819,7 +843,7 @@ onMounted(async () => {
       <Button variant="outline" size="sm" @click="openPersonaTransfer">
         <Icon name="sliders" />导入 / 导出
       </Button>
-      <Button variant="outline" size="sm" @click="creating = !creating">
+      <Button variant="outline" size="sm" :disabled="saving" @click="creating = !creating">
         <Icon :name="creating ? 'chevron-down' : 'plus'" />{{ creating ? '取消新建' : '新建人格' }}
       </Button>
     </template>
@@ -837,11 +861,11 @@ onMounted(async () => {
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div class="grid gap-1.5">
           <label for="new-persona-name" class="text-[13px] font-medium">名称</label>
-          <Input id="new-persona-name" v-model="newName" maxlength="100" placeholder="例如：写作助手" />
+          <Input id="new-persona-name" v-model="newName" maxlength="100" :disabled="saving" placeholder="例如：写作助手" />
         </div>
         <div class="grid gap-1.5">
           <label for="new-persona-model" class="text-[13px] font-medium">专属对话模型（可选）</label>
-          <Select id="new-persona-model" v-model="newModel">
+          <Select id="new-persona-model" v-model="newModel" :disabled="saving">
             <option value="">跟随默认对话模型</option>
             <option v-for="model in eligibleChatModels" :key="model.id" :value="model.id">{{ model.name || model.id }}</option>
           </Select>
@@ -849,11 +873,11 @@ onMounted(async () => {
       </div>
       <div class="grid gap-1.5">
         <label for="new-persona-prompt" class="text-[13px] font-medium">人格正文</label>
-        <Textarea id="new-persona-prompt" v-model="newPrompt" :rows="5" placeholder="描述语气、边界、偏好与回答方式…" />
+        <Textarea id="new-persona-prompt" v-model="newPrompt" :rows="5" :disabled="saving" placeholder="描述语气、边界、偏好与回答方式…" />
       </div>
     </CardContent>
     <CardFooter class="justify-end">
-      <Button variant="ghost" size="sm" @click="creating = false">取消</Button>
+      <Button variant="ghost" size="sm" :disabled="saving" @click="creating = false">取消</Button>
       <Button size="sm" :disabled="saving || !newName.trim()" @click="createPersona">
         <Icon name="check" />{{ saving ? '创建中…' : '创建' }}
       </Button>
@@ -919,6 +943,9 @@ onMounted(async () => {
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
           <p v-else-if="selected && !promptReady" class="text-xs text-muted-foreground">尚未读取到所选人格的正文，保存暂不可用；请点击「重新读取」。</p>
           <template v-else-if="selected">
+            <Alert v-if="formOutdated" tone="warning" class="mb-1">
+              列表中的人格名称或模型已更新，与当前表单不一致；保存时会提示冲突，请点击「重新读取」载入最新配置。
+            </Alert>
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div class="grid gap-1.5">
                 <label for="edit-persona-name" class="text-[13px] font-medium">人格名称</label>
