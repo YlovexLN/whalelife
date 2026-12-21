@@ -95,6 +95,95 @@ export function marketDecisionNotice(
   return request.message || '已确认，正在执行。'
 }
 
+/** 按插件维护的授权草稿：区分「用户改过的字段」与「上次同步的服务端基线」，供重读时逐字段合并。 */
+export interface MarketGrantDraft {
+  install: boolean
+  update: boolean
+  dirty: { install: boolean; update: boolean }
+  base: { install: boolean; update: boolean }
+  conflict: { install: boolean; update: boolean }
+}
+
+export type MarketGrantKey = 'install' | 'update'
+
+function grantPair(plugin: MarketPermissionPlugin) {
+  return { install: plugin.install === true, update: plugin.update === true }
+}
+
+function emptyDraft(server: { install: boolean; update: boolean }): MarketGrantDraft {
+  return {
+    ...server,
+    dirty: { install: false, update: false },
+    base: { ...server },
+    conflict: { install: false, update: false },
+  }
+}
+
+/**
+ * 重读授权列表时逐字段合并：
+ * - 未编辑过的字段跟随服务端最新授权（撤销的授权不会因为旧草稿被重新提交）；
+ * - 用户实际改过但未保存的字段保留其选择；
+ * - 同一字段若在别处被改过（服务端值与上次同步基线不同），保留输入并标记冲突，要求重新选择后再保存。
+ */
+export function mergeMarketGrants(
+  previous: Record<string, MarketGrantDraft>,
+  view: MarketPermissionView | null,
+): Record<string, MarketGrantDraft> {
+  const drafts: Record<string, MarketGrantDraft> = {}
+  for (const plugin of view?.plugins ?? []) {
+    const server = grantPair(plugin)
+    const before = previous[plugin.id]
+    if (!before) {
+      drafts[plugin.id] = emptyDraft(server)
+      continue
+    }
+    const next = emptyDraft(server)
+    for (const key of ['install', 'update'] as MarketGrantKey[]) {
+      if (!before.dirty[key]) continue
+      // 用户改过但未保存的字段：保留输入、继续算作脏，并在别处改过时标出冲突。
+      next[key] = before[key]
+      next.dirty[key] = true
+      next.conflict[key] = server[key] !== before.base[key]
+    }
+    drafts[plugin.id] = next
+  }
+  return drafts
+}
+
+/** 保存成功后只回填这一行，并把其脏标记与冲突清空；其他行的未保存选择保持不变。 */
+export function applyMarketGrant(
+  previous: Record<string, MarketGrantDraft>,
+  view: MarketPermissionView | null,
+  pluginId: string,
+): Record<string, MarketGrantDraft> {
+  const plugin = view?.plugins.find((item) => item.id === pluginId)
+  if (!plugin) return previous
+  return { ...previous, [pluginId]: emptyDraft(grantPair(plugin)) }
+}
+
+/** 用户重新选择某个字段：记录为已编辑并解除该字段的冲突标记。 */
+export function markMarketGrant(
+  draft: MarketGrantDraft,
+  key: MarketGrantKey,
+  value: string,
+): MarketGrantDraft {
+  return {
+    ...draft,
+    [key]: value === 'allow',
+    dirty: { ...draft.dirty, [key]: true },
+    conflict: { ...draft.conflict, [key]: false },
+  }
+}
+
+/** 存在冲突的字段名（中文），用于提示与禁用保存。 */
+export function marketConflictLabels(draft: MarketGrantDraft | undefined): string[] {
+  if (!draft) return []
+  const labels: string[] = []
+  if (draft.conflict.install) labels.push('自主安装')
+  if (draft.conflict.update) labels.push('自主更新')
+  return labels
+}
+
 /** 把视图里的授权列表转成按插件 ID 的查找表，缺失时视为全部逐次确认。 */
 export function marketGrants(view: MarketPermissionView | null): Map<string, MarketPermissionPlugin> {
   const map = new Map<string, MarketPermissionPlugin>()

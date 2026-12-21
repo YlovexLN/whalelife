@@ -31,6 +31,7 @@ import {
   sameCreateSubmission,
   sharedPersonaCreateDraft,
   sharedPersonaCreateOutcome,
+  sharedPersonaDelete,
   sharedPersonaDrafts,
   sharedPersonaNotice,
   sharedPersonaSaveOutcome,
@@ -63,6 +64,8 @@ let configRequestSeq = 0
 function applyConfigSnapshot(data: any) {
   configRequestSeq += 1
   config.value = data
+  // 快照已就绪：即使更早发出的列表请求随后返回（或失败），列表也不应停留在「正在读取」。
+  loading.value = false
 }
 
 const selectedId = ref('')
@@ -83,6 +86,10 @@ const saving = ref(false)
 const testingSession = ref(false)
 const deleteConfirm = ref(false)
 const deleting = ref(false)
+// 删除的进行中与最终结果放模块级共享：请求在切页后完成时，重新挂载的页面仍能锁住目标人格并接收成功或失败结果。
+const deleteOutcome = reactive(sharedPersonaDelete)
+const deletingTarget = computed(() => (deleteOutcome.status === 'pending' ? deleteOutcome.id : ''))
+const targetDeleting = computed(() => deleting.value || (!!selectedId.value && deletingTarget.value === selectedId.value))
 const error = ref('')
 const notice = ref('')
 
@@ -373,23 +380,34 @@ const saveOutcome = reactive(sharedPersonaSaveOutcome)
 /**
  * 应用保存成功结果：列表快照、当前聊天人格标记、提示与草稿基线都以服务端结果为准。
  * 用户在保存等待期间（或切页重建后的表单里）补写的新输入保留，并以本次结果为新的基线。
+ * skipConfig：结果在页面卸载期间到达、挂载时已重新读取列表时为 true，不再用旧回执的快照覆盖较新的读取结果。
  */
-function applySaveOutcome() {
+function applySaveOutcome(skipConfig = false) {
   if (saveOutcome.version === saveOutcome.applied) return
   saveOutcome.applied = saveOutcome.version
   const id = saveOutcome.id
   const submitted = saveOutcome.submitted
   const saved = saveOutcome.persona
-  if (saveOutcome.config) applyConfigSnapshot(saveOutcome.config)
-  else void loadConfig()
+  if (!skipConfig) {
+    if (saveOutcome.config) applyConfigSnapshot(saveOutcome.config)
+    else void loadConfig()
+  }
   if (saveOutcome.notice) setNotice(saveOutcome.notice)
   const nextConfigRevision = String(saveOutcome.config?.revision ?? '')
+  const freshRevision = String(config.value?.revision ?? '')
   const savedRevision = saved ? String(saved.revision ?? '') : ''
   const savedName = saved ? String(saved.name ?? submitted?.name ?? '') : (submitted?.name ?? '')
   const savedModel = saved
     ? (typeof saved.model === 'string' ? saved.model : '')
     : (submitted?.model ?? '')
   const savedPrompt = saved ? String(saved.prompt ?? submitted?.prompt ?? '') : (submitted?.prompt ?? '')
+  // 挂载时已读到更新的列表：仅当该人格在最新列表中未被别处改动时，才把表单基线推进到最新配置版本。
+  const freshMeta = skipConfig ? personas.value.find((item: any) => item.id === id) : null
+  const freshUnchanged =
+    !!freshMeta &&
+    String(freshMeta.name ?? '') === savedName &&
+    (typeof freshMeta.model === 'string' ? freshMeta.model : '') === savedModel
+  const formConfigRevision = skipConfig && freshUnchanged ? freshRevision || nextConfigRevision : nextConfigRevision
   if (submitted) {
     const draft = personaDrafts.get(id)
     const draftIsNewer =
@@ -420,7 +438,7 @@ function applySaveOutcome() {
         originalModel.value = savedModel
         originalPrompt.value = savedPrompt
         if (savedRevision) promptRevision.value = savedRevision
-        if (nextConfigRevision) configRevision.value = nextConfigRevision
+        if (formConfigRevision) configRevision.value = formConfigRevision
         syncLoadedDraft()
       } else {
         editName.value = savedName
@@ -430,7 +448,7 @@ function applySaveOutcome() {
         originalModel.value = savedModel
         originalPrompt.value = savedPrompt
         if (savedRevision) promptRevision.value = savedRevision
-        if (nextConfigRevision) configRevision.value = nextConfigRevision
+        if (formConfigRevision) configRevision.value = formConfigRevision
       }
     }
   }
@@ -443,7 +461,7 @@ watch(
 )
 
 async function saveSelected(activate: boolean) {
-  if (!selected.value || !config.value || saving.value || !promptReady.value) return
+  if (!selected.value || !config.value || saving.value || !promptReady.value || targetDeleting.value) return
   const targetId = selectedId.value
   const trimmedName = editName.value.trim()
   if (!trimmedName) {
@@ -453,6 +471,7 @@ async function saveSelected(activate: boolean) {
   saving.value = true
   error.value = ''
   setNotice('')
+  const configRevisionBefore = configRevision.value
   // 记下这次真正提交的内容：回执到达时用它判断表单/草稿是否又被补写。
   const submitted = {
     name: trimmedName,
@@ -478,6 +497,7 @@ async function saveSelected(activate: boolean) {
     saveOutcome.config = result?.config ?? null
     saveOutcome.persona = result?.persona ?? null
     saveOutcome.submitted = submitted
+    saveOutcome.configRevisionBefore = configRevisionBefore
     saveOutcome.notice = notice
     saveOutcome.version += 1
   } catch (caught: any) {
@@ -500,6 +520,10 @@ function canDeleteSelected(ignoreDeleting = false) {
 }
 
 function requestDeleteSelected() {
+  if (deleteOutcome.status === 'pending') {
+    error.value = '正在删除人格，请等待结果返回。'
+    return
+  }
   if (!canDeleteSelected()) {
     if (selected.value?.id === activePersona.value) error.value = '请先启用其他人格，再删除当前聊天人格。'
     else if (personas.value.length <= 1) error.value = '至少保留一个人格，请先新建并启用其他人格。'
@@ -510,12 +534,60 @@ function requestDeleteSelected() {
   deleteConfirm.value = true
 }
 
+/**
+ * 应用删除结果：失败时保留原因并解锁；成功时更新列表、推进基于删除前版本的草稿基线并提示。
+ * skipConfig：结果在页面卸载期间到达、挂载时已重新读取列表时为 true，只用结果推进草稿基线，不覆盖较新的列表。
+ */
+function applyDeleteOutcome(skipConfig = false) {
+  if (deleteOutcome.version === deleteOutcome.applied) return
+  deleteOutcome.applied = deleteOutcome.version
+  if (deleteOutcome.status === 'failed') {
+    error.value = deleteOutcome.error || '删除人格失败'
+    return
+  }
+  if (deleteOutcome.status !== 'done') return
+  const id = deleteOutcome.id
+  const before = deleteOutcome.configRevisionBefore
+  const after = deleteOutcome.revisionAfter
+  discardDraft(id)
+  // 只推进基于本次删除前配置版本形成的草稿：其他窗口冲突或更旧版本的草稿继续保持 409 保护。
+  if (after) {
+    for (const draft of personaDrafts.values()) {
+      if (draft.configRevision === before) draft.configRevision = after
+    }
+    // 当前页正在编辑的草稿（已恢复进表单）也要同步前进，切页后首次保存不能仍用旧版本。
+    if (loadedPersonaId.value && loadedPersonaId.value !== id && configRevision.value === before) {
+      configRevision.value = after
+    }
+  }
+  if (!skipConfig) {
+    if (deleteOutcome.config) applyConfigSnapshot(deleteOutcome.config)
+    else void loadConfig()
+    if (selectedId.value === id) selectPersona(String(deleteOutcome.config?.activePersona ?? ''))
+  }
+  if (deleteOutcome.notice) setNotice(deleteOutcome.notice)
+  emit('refresh')
+}
+
+watch(
+  () => deleteOutcome.version,
+  () => applyDeleteOutcome(),
+)
+
 async function performDelete() {
   const target = selected.value
-  if (!target || deleting.value || !canDeleteSelected()) return
+  if (!target || deleting.value || deleteOutcome.status === 'pending' || !canDeleteSelected()) return
   deleting.value = true
   error.value = ''
   const configRevisionBefore = String(config.value?.revision ?? '')
+  deleteOutcome.status = 'pending'
+  deleteOutcome.id = target.id
+  deleteOutcome.name = target.name || target.id
+  deleteOutcome.configRevisionBefore = configRevisionBefore
+  deleteOutcome.config = null
+  deleteOutcome.revisionAfter = ''
+  deleteOutcome.error = ''
+  deleteOutcome.notice = ''
   try {
     // 确认时再核对其他标签页是否正有未保存编辑（与导出共用同一编辑锁）。
     await checkPersonaEditing(target.id)
@@ -527,20 +599,17 @@ async function performDelete() {
       confirmed: true,
     })
     deleteConfirm.value = false
-    discardDraft(target.id)
-    // 只推进基于本次删除前配置版本形成的草稿：其他窗口冲突或更旧版本的草稿继续保持 409 保护。
-    const nextRevision = String(nextConfig?.revision ?? '')
-    for (const draft of personaDrafts.values()) {
-      if (draft.configRevision === configRevisionBefore) draft.configRevision = nextRevision
-    }
-    if (configRevision.value === configRevisionBefore) configRevision.value = nextRevision
-    applyConfigSnapshot(nextConfig)
-    selectPersona(String(nextConfig?.activePersona ?? ''))
-    setNotice('已删除人格「' + (target.name || target.id) + '」，聊天记录和记忆已保留。')
-    emit('refresh')
+    deleteOutcome.status = 'done'
+    deleteOutcome.config = nextConfig ?? null
+    deleteOutcome.revisionAfter = String(nextConfig?.revision ?? '')
+    deleteOutcome.notice = '已删除人格「' + (target.name || target.id) + '」，聊天记录和记忆已保留。'
+    // 由当前挂载中的页面通过 watch 统一应用，避免卸载页面的处理器把结果标记成已应用而新页面收不到。
+    deleteOutcome.version += 1
   } catch (caught: any) {
     deleteConfirm.value = false
-    error.value = String(caught?.message ?? '删除人格失败')
+    deleteOutcome.status = 'failed'
+    deleteOutcome.error = String(caught?.message ?? '删除人格失败')
+    deleteOutcome.version += 1
   } finally {
     deleting.value = false
   }
@@ -1151,6 +1220,7 @@ onMounted(async () => {
   // 先记下离开前正在编辑的人格，避免 loadConfig 自动选回当前聊天人格并覆盖共享记忆。
   const remembered = sharedPersonaSelection.id
   const outcomeAtMount = appliedOutcomeVersion
+  const deleteVersionAtMount = deleteOutcome.version
   await loadConfig()
   if (appliedOutcomeVersion !== outcomeAtMount) {
     // 挂载期间已收到切页后完成的创建结果：保留其选中的新人格，不被离开前的记忆覆盖。
@@ -1163,8 +1233,12 @@ onMounted(async () => {
   // 离开前提交的创建若结果不明确，先核实是否已写入，避免同一次新建被原样重复提交；未写入则保留输入可正常重试。
   if (createDraft.pending && !createDraft.submitting) await runPendingVerification()
   await loadPrompt(selectedId.value)
-  // 保存结果可能在卸载期间到达：挂载后补应用列表、当前标记与基线。
-  if (saveOutcome.version !== saveOutcome.applied) applySaveOutcome()
+  // 删除结果可能在卸载期间到达：列表已重新读取，只补应用提示与草稿基线，不用旧快照覆盖较新的列表。
+  if (deleteOutcome.version === deleteVersionAtMount && deleteOutcome.version !== deleteOutcome.applied) {
+    applyDeleteOutcome(true)
+  }
+  // 保存结果可能在卸载期间到达：挂载时刚读取的列表比旧回执更新，只按内容更新草稿基线与提示，不覆盖当前标记。
+  if (saveOutcome.version !== saveOutcome.applied) applySaveOutcome(true)
   // 提示最后恢复：创建结果可能在卸载期间到达，返回本页时仍要看得见。
   if (sharedNotice.text) notice.value = sharedNotice.text
 })
@@ -1281,7 +1355,7 @@ onMounted(async () => {
           <ConfirmBar
             v-if="deleteConfirm"
             tone="danger"
-            :busy="deleting"
+            :busy="targetDeleting"
             :message="
               '删除人格「' + (selected?.name || selected?.id || '') + '」？删除后无法在控制台撤销，已有聊天记录、记忆和人格原文文件都会保留。'
             "
@@ -1290,6 +1364,7 @@ onMounted(async () => {
             @confirm="performDelete"
             @cancel="deleteConfirm = false"
           />
+          <p v-if="targetDeleting && !deleteConfirm" class="text-xs text-muted-foreground">正在删除人格「{{ selected?.name || selected?.id || '' }}」…</p>
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
           <p v-else-if="selected && !promptReady" class="text-xs text-muted-foreground">尚未读取到所选人格的正文，保存暂不可用；请点击「重新读取」。</p>
           <template v-else-if="selected">
@@ -1299,11 +1374,11 @@ onMounted(async () => {
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div class="grid gap-1.5">
                 <label for="edit-persona-name" class="text-[13px] font-medium">人格名称</label>
-                <Input id="edit-persona-name" v-model="editName" maxlength="100" :disabled="saving || deleting" placeholder="例如：写作助手" />
+                <Input id="edit-persona-name" v-model="editName" maxlength="100" :disabled="saving || targetDeleting" placeholder="例如：写作助手" />
               </div>
               <div class="grid gap-1.5">
                 <label for="edit-persona-model" class="text-[13px] font-medium">专属对话模型</label>
-                <Select id="edit-persona-model" v-model="editModel" :disabled="saving || deleting">
+                <Select id="edit-persona-model" v-model="editModel" :disabled="saving || targetDeleting">
                   <option value="">跟随默认对话模型</option>
                   <option v-for="model in selectableChatModels(editModel)" :key="model.id" :value="model.id">
                     {{ model.name || model.id }}{{ isEligibleChatModel(model) ? '' : '（当前不可用）' }}
@@ -1317,7 +1392,7 @@ onMounted(async () => {
                 id="edit-persona-prompt"
                 v-model="prompt"
                 :rows="14"
-                :disabled="saving || deleting"
+                :disabled="saving || targetDeleting"
                 placeholder="填写人格系统提示词…"
                 class="font-mono text-xs leading-relaxed"
               />
@@ -1343,19 +1418,19 @@ onMounted(async () => {
               variant="ghost"
               size="sm"
               class="text-destructive hover:text-destructive"
-              :disabled="saving || deleting || dirty || !promptReady || selected.id === activePersona || personas.length <= 1"
+              :disabled="saving || targetDeleting || dirty || !promptReady || selected.id === activePersona || personas.length <= 1"
               @click="requestDeleteSelected"
             >
-              <Icon name="trash" />{{ deleting ? '删除中…' : '删除人格' }}
+              <Icon name="trash" />{{ targetDeleting ? '删除中…' : '删除人格' }}
             </Button>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" :disabled="saving || !dirty || !promptReady" @click="saveSelected(false)">
+            <Button variant="outline" size="sm" :disabled="saving || targetDeleting || !dirty || !promptReady" @click="saveSelected(false)">
               <Icon name="check" />{{ saving ? '保存中…' : '保存' }}
             </Button>
             <Button
               size="sm"
-              :disabled="saving || !promptReady || (!dirty && selected.id === activePersona)"
+              :disabled="saving || targetDeleting || !promptReady || (!dirty && selected.id === activePersona)"
               @click="saveSelected(true)"
             >
               <Icon name="spark" />{{ selected.id === activePersona ? '保存并保持启用' : '保存并启用' }}

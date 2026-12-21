@@ -18,11 +18,17 @@ import Icon from '@/components/ui/Icon.vue'
 import Select from '@/components/ui/Select.vue'
 import { api, post } from '@/lib/api'
 import {
+  applyMarketGrant,
   marketActionLabels,
+  marketConflictLabels,
   marketDecisionNotice,
+  markMarketGrant,
   marketplaceTab,
   marketRequestPending,
   marketRequestStatus,
+  mergeMarketGrants,
+  type MarketGrantDraft,
+  type MarketGrantKey,
   type MarketPermissionRequest,
   type MarketPermissionView,
 } from '@/lib/marketplace'
@@ -294,7 +300,7 @@ const marketBusy = ref('')
 const marketError = ref('')
 const marketNotice = ref('')
 const marketView = ref<MarketPermissionView | null>(null)
-const marketDrafts = ref<Record<string, { install: boolean; update: boolean }>>({})
+const marketDrafts = ref<Record<string, MarketGrantDraft>>({})
 const marketReviewId = ref('')
 const marketReview = computed<MarketPermissionRequest | null>(() => {
   if (!marketReviewId.value) return null
@@ -304,21 +310,16 @@ const marketReviewPending = computed(() => !!marketReview.value && marketRequest
 
 /** 服务器确认写入某个插件后，只同步这一行的草稿，保留其他行尚未保存的选择。 */
 function applyMarketPlugin(view: MarketPermissionView | null, pluginId: string) {
-  const plugin = view?.plugins.find((item) => item.id === pluginId)
-  if (!plugin) return
-  marketDrafts.value = {
-    ...marketDrafts.value,
-    [pluginId]: { install: plugin.install === true, update: plugin.update === true },
-  }
+  marketDrafts.value = applyMarketGrant(marketDrafts.value, view, pluginId)
 }
 
-/** 面板载入/刷新：保留已有未保存草稿，只为新出现的插件建立草稿，并移除已不存在的插件。 */
+/** 面板载入/刷新：按字段合并，未编辑字段跟随最新授权，改过的字段保留并标出冲突。 */
 function syncMarketDrafts(view: MarketPermissionView | null) {
-  const drafts: Record<string, { install: boolean; update: boolean }> = {}
-  for (const plugin of view?.plugins ?? []) {
-    drafts[plugin.id] = marketDrafts.value[plugin.id] ?? { install: plugin.install === true, update: plugin.update === true }
-  }
-  marketDrafts.value = drafts
+  marketDrafts.value = mergeMarketGrants(marketDrafts.value, view)
+}
+
+function marketConflictFields(pluginId: string): string[] {
+  return marketConflictLabels(marketDrafts.value[pluginId])
 }
 
 function syncMarketReview(view: MarketPermissionView | null) {
@@ -359,15 +360,22 @@ function toggleMarketplace() {
   if (marketOpen.value) void loadMarketplace()
 }
 
-function marketDraftFor(pluginId: string) {
-  return marketDrafts.value[pluginId] ?? { install: false, update: false }
+function marketDraftFor(pluginId: string): MarketGrantDraft {
+  return (
+    marketDrafts.value[pluginId] ?? {
+      install: false,
+      update: false,
+      dirty: { install: false, update: false },
+      base: { install: false, update: false },
+      conflict: { install: false, update: false },
+    }
+  )
 }
 
-function setMarketDraft(pluginId: string, key: 'install' | 'update', value: string) {
-  const current = marketDraftFor(pluginId)
+function setMarketDraft(pluginId: string, key: MarketGrantKey, value: string) {
   marketDrafts.value = {
     ...marketDrafts.value,
-    [pluginId]: { ...current, [key]: value === 'allow' },
+    [pluginId]: markMarketGrant(marketDraftFor(pluginId), key, value),
   }
 }
 
@@ -375,6 +383,10 @@ async function saveMarketPermission(pluginId: string) {
   const view = marketView.value
   const plugin = view?.plugins.find((item) => item.id === pluginId)
   if (!plugin || !view || !marketplaceTab || marketBusy.value) return
+  if (marketConflictFields(pluginId).length) {
+    marketError.value = '「' + (plugin.name || pluginId) + '」的权限已被其他窗口修改，请重新选择后再保存。'
+    return
+  }
   const draft = marketDraftFor(pluginId)
   marketBusy.value = 'save:' + pluginId
   marketError.value = ''
@@ -586,6 +598,9 @@ onMounted(() => {
                   <p class="text-muted-foreground">
                     未授权时每次操作都需要确认；申请方升级后需重新授权。
                   </p>
+                  <p v-if="marketConflictFields(plugin.id).length" role="alert" class="text-destructive">
+                    {{ marketConflictFields(plugin.id).join('、') }}已被其他窗口修改，请重新选择后再保存。
+                  </p>
                 </div>
                 <div class="flex flex-wrap items-end gap-2">
                   <label class="grid gap-1 text-[11px] text-muted-foreground">
@@ -614,7 +629,7 @@ onMounted(() => {
                   </label>
                   <Button
                     size="sm"
-                    :disabled="marketBusy !== ''"
+                    :disabled="marketBusy !== '' || marketConflictFields(plugin.id).length > 0"
                     @click="saveMarketPermission(plugin.id)"
                   >{{ marketBusy === 'save:' + plugin.id ? '保存中…' : '保存权限' }}</Button>
                 </div>

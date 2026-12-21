@@ -575,3 +575,51 @@ test("AI 商店权限：待处理判定、状态文案与授权查找表", async
   assert.match(market.marketDecisionNotice({ ...baseRequest, status: "running", message: "已确认，正在执行。" }, true), /正在执行/);
 });
 
+test("AI 商店权限：重读时未编辑字段跟随最新授权，改过的字段保留并标出冲突", async () => {
+  const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
+  const view = (install: boolean, update: boolean) => ({
+    revision: "r",
+    plugins: [{ id: "p", name: "P", version: "1", install, update }],
+    requests: [],
+  });
+  // 初次载入：全部字段都来自服务端，没有脏标记与冲突。
+  let drafts = market.mergeMarketGrants({}, view(true, false));
+  assert.deepEqual(drafts.p, {
+    install: true,
+    update: false,
+    dirty: { install: false, update: false },
+    base: { install: true, update: false },
+    conflict: { install: false, update: false },
+  });
+  // 另一窗口撤销安装授权后重读：用户没改过安装，必须跟随服务端变成 confirm。
+  drafts = market.mergeMarketGrants(drafts, view(false, false));
+  assert.equal(drafts.p.install, false);
+  assert.deepEqual(drafts.p.conflict, { install: false, update: false });
+  // 用户只改更新：重读后安装继续跟随服务端，更新保留用户选择且不算冲突。
+  drafts = { p: market.markMarketGrant(drafts.p, "update", "allow") };
+  drafts = market.mergeMarketGrants(drafts, view(false, false));
+  assert.equal(drafts.p.install, false);
+  assert.equal(drafts.p.update, true);
+  assert.deepEqual(drafts.p.conflict, { install: false, update: false });
+  assert.deepEqual(market.marketConflictLabels(drafts.p), []);
+  // 同一字段在别处被改过：保留用户输入，同时标出冲突并要求重新选择。
+  const conflicted = market.mergeMarketGrants(drafts, view(false, true));
+  assert.equal(conflicted.p.update, true);
+  assert.deepEqual(conflicted.p.conflict, { install: false, update: true });
+  assert.deepEqual(market.marketConflictLabels(conflicted.p), ["自主更新"]);
+  // 重新选择该字段即视为已核对，冲突解除。
+  const rechecked = market.markMarketGrant(conflicted.p, "update", "confirm");
+  assert.equal(rechecked.update, false);
+  assert.deepEqual(market.marketConflictLabels(rechecked), []);
+  // 保存成功只回填这一行，其他行的未保存选择保持不动。
+  const two = {
+    p: market.markMarketGrant(rechecked, "install", "allow"),
+    q: market.markMarketGrant(market.mergeMarketGrants({}, { revision: "r", plugins: [{ id: "q", name: "Q", version: "1", install: false, update: false }], requests: [] }).q, "update", "allow"),
+  };
+  const saved = market.applyMarketGrant(two, view(false, true), "p");
+  assert.equal(saved.p.install, false);
+  assert.equal(saved.p.update, true);
+  assert.deepEqual(saved.p.dirty, { install: false, update: false });
+  assert.equal(saved.q.update, true);
+});
+

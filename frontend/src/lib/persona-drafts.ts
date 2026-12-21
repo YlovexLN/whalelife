@@ -81,6 +81,8 @@ export interface PersonaSaveSubmission {
 /**
  * 保存成功结果：挂载中的页面（包括保存发起页卸载后重建的页面）据此同步配置快照、当前聊天人格标记、
  * 草稿基线与提示。version/applied 让同一结果只应用一次；卸载期间到达的结果在下次挂载时补应用。
+ * configRevisionBefore 记录提交时使用的配置版本：挂载时若已读到更新的列表，只按内容更新草稿基线，
+ * 不再用旧回执里的配置快照覆盖较新的读取结果。
  */
 export const sharedPersonaSaveOutcome: {
   version: number
@@ -89,6 +91,7 @@ export const sharedPersonaSaveOutcome: {
   config: any
   persona: any
   submitted: PersonaSaveSubmission | null
+  configRevisionBefore: string
   notice: string
 } = {
   version: 0,
@@ -97,6 +100,35 @@ export const sharedPersonaSaveOutcome: {
   config: null,
   persona: null,
   submitted: null,
+  configRevisionBefore: '',
+  notice: '',
+}
+
+/**
+ * 删除人格的进行中与最终结果：请求可能在切页后完成，挂载中的页面据此继续锁住目标人格、
+ * 应用删除后的列表、推进草稿配置版本并显示成功或失败原因。
+ */
+export const sharedPersonaDelete: {
+  version: number
+  applied: number
+  status: 'idle' | 'pending' | 'done' | 'failed'
+  id: string
+  name: string
+  configRevisionBefore: string
+  revisionAfter: string
+  config: any
+  error: string
+  notice: string
+} = {
+  version: 0,
+  applied: 0,
+  status: 'idle',
+  id: '',
+  name: '',
+  configRevisionBefore: '',
+  revisionAfter: '',
+  config: null,
+  error: '',
   notice: '',
 }
 
