@@ -88,6 +88,8 @@ export const sharedPersonaSaveOutcome: {
   version: number
   applied: number
   seq: number
+  /** 发起这次保存时，页面已应用过的配置读取次数：回执到达时若已有新的读取结果，旧快照不得覆盖它。 */
+  readsAtIssue: number
   id: string
   config: any
   persona: any
@@ -98,6 +100,7 @@ export const sharedPersonaSaveOutcome: {
   version: 0,
   applied: 0,
   seq: 0,
+  readsAtIssue: 0,
   id: '',
   config: null,
   persona: null,
@@ -126,6 +129,38 @@ export interface PersonaMutationOrder {
   applied: number
 }
 export const sharedPersonaMutationOrder: PersonaMutationOrder = { started: 0, applied: 0 }
+
+/**
+ * 每个目标人格最近一次已应用的变更序号：旧回执被跳过时，只有该目标没有被更晚的操作结果覆盖，
+ * 才能安全地把它的草稿基线推进到本次保存结果（否则会把更新的基线改回旧值）。
+ */
+/**
+ * 已应用的配置读取次数（模块级共享，切页重建不清零）：保存回执到达时用来判断
+ * 期间是否有整份配置被重新读取过，旧回执自带的快照不得覆盖更新的读取结果。
+ */
+export const sharedPersonaConfigReads = { count: 0 }
+export function notePersonaConfigRead(): number {
+  sharedPersonaConfigReads.count += 1
+  return sharedPersonaConfigReads.count
+}
+
+export const sharedPersonaTargetSeq = new Map<string, number>()
+export function notePersonaTargetApplied(
+  id: string,
+  seq: number,
+  map: Map<string, number> = sharedPersonaTargetSeq,
+): void {
+  if (!id || !seq) return
+  if (seq > (map.get(id) ?? 0)) map.set(id, seq)
+}
+export function personaTargetSuperseded(
+  id: string,
+  seq: number,
+  map: Map<string, number> = sharedPersonaTargetSeq,
+): boolean {
+  if (!id || !seq) return false
+  return (map.get(id) ?? 0) > seq
+}
 
 /** 开始一次人格变更操作（保存/启用/删除），领取递增序号。 */
 export function startPersonaMutation(order: PersonaMutationOrder = sharedPersonaMutationOrder): number {

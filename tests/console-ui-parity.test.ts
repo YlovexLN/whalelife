@@ -585,6 +585,7 @@ test("AI 商店权限：重读时未编辑字段跟随最新授权，改过的�
   // 初次载入：全部字段都来自服务端，没有脏标记与冲突。
   let drafts = market.mergeMarketGrants({}, view(true, false));
   assert.deepEqual(drafts.p, {
+    version: "1",
     install: true,
     update: false,
     dirty: { install: false, update: false },
@@ -681,6 +682,49 @@ test("商店权限响应顺序：更早发起、更晚返回的旧视图不得�
   // 之后发起的保存回执仍然可以应用。
   const save = market.startMarketResponse(order);
   assert.equal(market.acceptMarketResponse(save, order), true);
+});
+
+test("商店权限：申请插件版本变化时重置旧版本未保存的选择", async () => {
+  const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
+  const view = (version: string, install: boolean, update: boolean) => ({
+    revision: "r",
+    plugins: [{ id: "p", name: "P", version, install, update }],
+    requests: [],
+  });
+  // v1 全部逐次确认，用户把安装改成允许但未保存。
+  let drafts = market.mergeMarketGrants({}, view("1.0.0", false, false));
+  drafts = { p: market.markMarketGrant(drafts.p, "install", "allow") };
+  assert.equal(drafts.p.install, true);
+  assert.equal(drafts.p.dirty.install, true);
+  // 申请插件升级到 v2 后重读：旧版本未保存的选择不能沿用，按服务端值重置。
+  const upgraded = market.mergeMarketGrants(drafts, view("2.0.0", false, false));
+  assert.equal(upgraded.p.version, "2.0.0");
+  assert.equal(upgraded.p.install, false);
+  assert.deepEqual(upgraded.p.dirty, { install: false, update: false });
+  assert.deepEqual(market.marketConflictLabels(upgraded.p), []);
+  // 只改更新后保存：不会顺带把安装打开。
+  const only = market.markMarketGrant(upgraded.p, "update", "allow");
+  assert.equal(only.install, false);
+  assert.equal(only.update, true);
+  // 版本相同时仍按字段合并，未编辑字段跟随服务端。
+  const same = market.mergeMarketGrants({ p: only }, view("2.0.0", false, false));
+  assert.equal(same.p.install, false);
+  assert.equal(same.p.update, true);
+});
+
+test("人格旧回执被跳过时仍推进该人格的保存基线，但同一目标更新的结果不被覆盖", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const order = { started: 0, applied: 0 };
+  const map = new Map<string, number>();
+  const first = pd.startPersonaMutation(order); // 乙的保存（回执最后才到）
+  const second = pd.startPersonaMutation(order); // 随后甲上的操作先应用
+  assert.equal(pd.applyPersonaMutation(second, order), true);
+  pd.notePersonaTargetApplied("one", second, map);
+  // 乙的回执被跳过，但乙自身没有被更新的结果覆盖：仍应推进它的基线。
+  assert.equal(pd.applyPersonaMutation(first, order), false);
+  assert.equal(pd.personaTargetSuperseded("two", first, map), false);
+  // 甲已有更晚的结果：旧回执不得改回甲的基线。
+  assert.equal(pd.personaTargetSuperseded("one", first, map), true);
 });
 
 test("人格变更顺序：配置版本回到旧值时仍按操作先后丢弃旧回执", async () => {

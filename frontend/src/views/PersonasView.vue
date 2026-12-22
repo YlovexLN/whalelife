@@ -28,9 +28,13 @@ import {
   draftConfigRevisionFor,
   draftPromptRevisionFor,
   matchesPendingCreate,
+  notePersonaConfigRead,
+  notePersonaTargetApplied,
   pendingForSubmit,
   personaOutcomeOutdated,
+  personaTargetSuperseded,
   sameCreateSubmission,
+  sharedPersonaConfigReads,
   startPersonaMutation,
   sharedPersonaCreateDraft,
   sharedPersonaCreateOutcome,
@@ -62,6 +66,8 @@ const emit = defineEmits<{ (event: 'refresh'): void }>()
 
 const config = ref<any>(null)
 let configRequestSeq = 0
+/** 已应用的配置读取次数（模块级共享，切页重建不清零）。 */
+const configReads = sharedPersonaConfigReads
 
 /** 应用较新的配置快照并使更早的读取响应失效，避免迟到响应覆盖刚创建后的列表与版本。 */
 function applyConfigSnapshot(data: any) {
@@ -264,6 +270,7 @@ async function loadConfig() {
     const data = await api<any>('/api/model-config')
     if (seq !== configRequestSeq) return
     config.value = data
+    notePersonaConfigRead()
     const list = Array.isArray(data?.personas) ? data.personas : []
     if (!selectedId.value || !list.some((item: any) => item.id === selectedId.value)) {
       selectedId.value = data?.activePersona || list[0]?.id || ''
@@ -385,11 +392,75 @@ const saveOutcome = reactive(sharedPersonaSaveOutcome)
  * 用户在保存等待期间（或切页重建后的表单里）补写的新输入保留，并以本次结果为新的基线。
  * skipConfig：结果在页面卸载期间到达、挂载时已重新读取列表时为 true，不再用旧回执的快照覆盖较新的读取结果。
  */
+/**
+ * 把本次保存结果当作该人格的草稿/表单新基线（不触碰列表、当前标记与提示）。
+ * 旧回执被判定过期而整段跳过时也要执行：这次保存确实写入了磁盘，
+ * 补写必须能基于保存后的正文版本继续提交，否则会出现已保存却被 409 拒绝的情况。
+ * 若期间有别的窗口真实改过正文，磁盘版本已不同，保存仍会按冲突被拒绝。
+ */
+function reconcileSavedBaseline(freshConfigRevision: string) {
+  const id = saveOutcome.id
+  const submitted = saveOutcome.submitted
+  const saved = saveOutcome.persona
+  if (!id || !submitted) return
+  const savedName = saved ? String(saved.name ?? submitted.name) : submitted.name
+  const savedModel = saved
+    ? (typeof saved.model === 'string' ? saved.model : '')
+    : (submitted.model ?? '')
+  const savedPrompt = saved ? String(saved.prompt ?? submitted.prompt) : submitted.prompt
+  const savedRevision = saved ? String(saved.revision ?? '') : ''
+  const draft = personaDrafts.get(id)
+  const draftIsNewer =
+    !!draft &&
+    (draft.name.trim() !== submitted.name ||
+      (draft.model || null) !== submitted.model ||
+      draft.prompt !== submitted.prompt)
+  if (draftIsNewer) {
+    draft.originalName = savedName
+    draft.originalModel = savedModel
+    draft.originalPrompt = savedPrompt
+    if (savedRevision) draft.promptRevision = savedRevision
+    if (freshConfigRevision) draft.configRevision = freshConfigRevision
+    refreshDraftIds()
+  } else if (draft) {
+    discardDraft(id)
+  }
+  if (selectedId.value !== id || loadedPersonaId.value !== id) return
+  const formNewer =
+    editName.value.trim() !== submitted.name ||
+    (editModel.value || null) !== submitted.model ||
+    prompt.value !== submitted.prompt
+  originalName.value = savedName
+  originalModel.value = savedModel
+  originalPrompt.value = savedPrompt
+  if (savedRevision) promptRevision.value = savedRevision
+  if (freshConfigRevision) configRevision.value = freshConfigRevision
+  if (formNewer) {
+    // 保存等待期间（或切页重建后）又补写了：保留输入，只把基线推进到本次保存结果。
+    syncLoadedDraft()
+  } else {
+    editName.value = savedName
+    editModel.value = savedModel
+    prompt.value = savedPrompt
+  }
+}
+
 function applySaveOutcome(skipConfig = false) {
   if (saveOutcome.version === saveOutcome.applied) return
   saveOutcome.applied = saveOutcome.version
+  const latestRevision = () =>
+    String(config.value?.revision ?? '') || String(saveOutcome.config?.revision ?? '')
+  // 保存等待期间页面又完整读取过配置：以读取到的状态为准，回执自带的旧快照不得覆盖列表、当前标记与提示
+  // （例如另一窗口已切回别人格，而这条回执是更早那次启用的结果）。仅推进该人格的草稿基线。
+  if (saveOutcome.readsAtIssue > 0 && configReads.count > saveOutcome.readsAtIssue) {
+    if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline(latestRevision())
+    return
+  }
   // 已有更晚发起的操作结果先被应用（配置版本可能因内容回到原值而相同）：旧回执不得覆盖较新的列表与当前标记。
-  if (!applyPersonaMutation(saveOutcome.seq)) return
+  if (!applyPersonaMutation(saveOutcome.seq)) {
+    if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline(latestRevision())
+    return
+  }
   // 结果晚于后续成功操作才到达（如启用回执之后又保存/启用/删除了别人格）：旧回执不再覆盖较新的列表与当前标记。
   if (
     personaOutcomeOutdated(
@@ -397,9 +468,12 @@ function applySaveOutcome(skipConfig = false) {
       String(saveOutcome.config?.revision ?? ''),
       String(config.value?.revision ?? ''),
     )
-  )
+  ) {
+    if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline(latestRevision())
     return
+  }
   const id = saveOutcome.id
+  notePersonaTargetApplied(id, saveOutcome.seq)
   const submitted = saveOutcome.submitted
   const saved = saveOutcome.persona
   if (!skipConfig) {
@@ -483,6 +557,7 @@ async function saveSelected(activate: boolean) {
     return
   }
   const seq = startPersonaMutation()
+  const readsAtIssue = configReads.count
   saving.value = true
   error.value = ''
   setNotice('')
@@ -509,6 +584,7 @@ async function saveSelected(activate: boolean) {
       : '人格配置已保存。'
     // 结果写入共享状态：发起页可能已经卸载，当前挂载的页面据此同步配置版本、当前标记与基线。
     saveOutcome.seq = seq
+    saveOutcome.readsAtIssue = readsAtIssue
     saveOutcome.id = targetId
     saveOutcome.config = result?.config ?? null
     saveOutcome.persona = result?.persona ?? null
@@ -564,6 +640,7 @@ function applyDeleteOutcome(skipConfig = false) {
   if (deleteOutcome.status !== 'done') return
   // 已有更晚发起的操作结果先被应用：旧删除回执不得改回旧列表或旧当前标记。
   if (!applyPersonaMutation(deleteOutcome.seq)) return
+  notePersonaTargetApplied(deleteOutcome.id, deleteOutcome.seq)
   // 删除回执晚于切页后的保存/启用等其他成功操作才到达：当前配置已前进，旧快照不得改回旧列表或旧当前标记。
   if (
     personaOutcomeOutdated(

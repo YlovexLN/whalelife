@@ -371,6 +371,7 @@ function toggleMarketplace() {
 function marketDraftFor(pluginId: string): MarketGrantDraft {
   return (
     marketDrafts.value[pluginId] ?? {
+      version: '',
       install: false,
       update: false,
       dirty: { install: false, update: false },
@@ -411,8 +412,9 @@ async function saveMarketPermission(pluginId: string) {
       revision: view.revision,
     })
     if (!acceptMarketResponse(seq, marketOrder)) {
-      // 已有更晚发起的视图先被应用：保存已写入，重读一次让视图与草稿收敛。
-      void refreshMarketplaceView()
+      // 保存已经写入，只是有更晚发起的视图先被应用：这一行以回执里的服务端值为新基线，
+      // 清掉本次提交的脏标记与冲突，避免之后只改另一项时又把已撤销的字段提交回去。
+      marketDrafts.value = applyMarketGrant(marketDrafts.value, next, pluginId)
       marketNotice.value = '已保存「' + (plugin.name || pluginId) + '」的 AI 商店权限。'
       return
     }
@@ -440,14 +442,15 @@ async function decideMarketRequest(requestId: string, approve: boolean) {
       requestId,
       approve,
     })
-    if (!acceptMarketResponse(seq, marketOrder)) {
-      void refreshMarketplaceView()
-      return
-    }
-    // 决定回执带回了最新授权：未编辑字段跟随服务端（撤销的权限不会被旧草稿重新提交），改过未保存的字段保留并核对冲突。
-    applyMarketView(next)
     // 按本次申请 ID 的实际状态与消息提示，失败/完成不能继续显示「正在执行」。
+    // 即使视图本身已被更晚发起的读取覆盖，这次决定的实际结果仍需显示，不能因为跳过视图而丢掉失败提示。
     const decided = next.requests?.find((item) => item.requestId === requestId)
+    if (acceptMarketResponse(seq, marketOrder)) {
+      // 决定回执带回了最新授权：未编辑字段跟随服务端（撤销的权限不会被旧草稿重新提交），改过未保存的字段保留并核对冲突。
+      applyMarketView(next)
+    } else {
+      void refreshMarketplaceView()
+    }
     marketNotice.value = marketDecisionNotice(decided, approve)
     marketReviewId.value = ''
   } catch (caught: any) {

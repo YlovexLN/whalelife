@@ -97,6 +97,8 @@ export function marketDecisionNotice(
 
 /** 按插件维护的授权草稿：区分「用户改过的字段」与「上次同步的服务端基线」，供重读时逐字段合并。 */
 export interface MarketGrantDraft {
+  /** 草稿对应的申请插件版本：版本变化时旧选择不能沿用到新版本授权。 */
+  version: string
   install: boolean
   update: boolean
   dirty: { install: boolean; update: boolean }
@@ -110,8 +112,12 @@ function grantPair(plugin: MarketPermissionPlugin) {
   return { install: plugin.install === true, update: plugin.update === true }
 }
 
-function emptyDraft(server: { install: boolean; update: boolean }): MarketGrantDraft {
+function emptyDraft(
+  server: { install: boolean; update: boolean },
+  version = '',
+): MarketGrantDraft {
   return {
+    version,
     ...server,
     dirty: { install: false, update: false },
     base: { ...server },
@@ -134,11 +140,12 @@ export function mergeMarketGrants(
   for (const plugin of view?.plugins ?? []) {
     const server = grantPair(plugin)
     const before = previous[plugin.id]
-    if (!before) {
-      drafts[plugin.id] = emptyDraft(server)
+    // 申请插件版本发生变化（升级/替换）：上一版本未保存的选择不能被当成新版本的授权，直接以服务端值重置。
+    if (!before || before.version !== plugin.version) {
+      drafts[plugin.id] = emptyDraft(server, plugin.version)
       continue
     }
-    const next = emptyDraft(server)
+    const next = emptyDraft(server, plugin.version)
     for (const key of ['install', 'update'] as MarketGrantKey[]) {
       if (!before.dirty[key]) continue
       // 用户改过但未保存的字段：保留输入与编辑时的服务端基线；别处改过则持续标出冲突。
@@ -160,7 +167,7 @@ export function applyMarketGrant(
 ): Record<string, MarketGrantDraft> {
   const plugin = view?.plugins.find((item) => item.id === pluginId)
   if (!plugin) return previous
-  return { ...previous, [pluginId]: emptyDraft(grantPair(plugin)) }
+  return { ...previous, [pluginId]: emptyDraft(grantPair(plugin), plugin.version) }
 }
 
 /**
