@@ -26,6 +26,7 @@ import {
   marketplaceTab,
   marketRequestPending,
   marketRequestStatus,
+  marketServerGrant,
   mergeMarketGrants,
   type MarketGrantDraft,
   type MarketGrantKey,
@@ -375,7 +376,8 @@ function marketDraftFor(pluginId: string): MarketGrantDraft {
 function setMarketDraft(pluginId: string, key: MarketGrantKey, value: string) {
   marketDrafts.value = {
     ...marketDrafts.value,
-    [pluginId]: markMarketGrant(marketDraftFor(pluginId), key, value),
+    // 重新选择按当前服务端授权核对冲突基线，避免刷新后同一冲突反复出现或旧冲突残留。
+    [pluginId]: markMarketGrant(marketDraftFor(pluginId), key, value, marketServerGrant(marketView.value, pluginId)),
   }
 }
 
@@ -425,6 +427,8 @@ async function decideMarketRequest(requestId: string, approve: boolean) {
       approve,
     })
     marketView.value = next
+    // 决定回执带回了最新授权：未编辑字段跟随服务端（撤销的权限不会被旧草稿重新提交），改过未保存的字段保留并核对冲突。
+    syncMarketDrafts(next)
     // 按本次申请 ID 的实际状态与消息提示，失败/完成不能继续显示「正在执行」。
     const decided = next.requests?.find((item) => item.requestId === requestId)
     marketNotice.value = marketDecisionNotice(decided, approve)

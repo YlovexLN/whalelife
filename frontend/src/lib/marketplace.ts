@@ -123,7 +123,8 @@ function emptyDraft(server: { install: boolean; update: boolean }): MarketGrantD
  * 重读授权列表时逐字段合并：
  * - 未编辑过的字段跟随服务端最新授权（撤销的授权不会因为旧草稿被重新提交）；
  * - 用户实际改过但未保存的字段保留其选择；
- * - 同一字段若在别处被改过（服务端值与上次同步基线不同），保留输入并标记冲突，要求重新选择后再保存。
+ * - 同一字段若在别处被改过（服务端值与用户编辑时确认的基线不同），保留输入并标记冲突；
+ *   基线固定为编辑当时的服务端值，重复刷新不会把冲突抹掉，直到用户重新选择该字段。
  */
 export function mergeMarketGrants(
   previous: Record<string, MarketGrantDraft>,
@@ -140,9 +141,10 @@ export function mergeMarketGrants(
     const next = emptyDraft(server)
     for (const key of ['install', 'update'] as MarketGrantKey[]) {
       if (!before.dirty[key]) continue
-      // 用户改过但未保存的字段：保留输入、继续算作脏，并在别处改过时标出冲突。
+      // 用户改过但未保存的字段：保留输入与编辑时的服务端基线；别处改过则持续标出冲突。
       next[key] = before[key]
       next.dirty[key] = true
+      next.base[key] = before.base[key]
       next.conflict[key] = server[key] !== before.base[key]
     }
     drafts[plugin.id] = next
@@ -161,18 +163,32 @@ export function applyMarketGrant(
   return { ...previous, [pluginId]: emptyDraft(grantPair(plugin)) }
 }
 
-/** 用户重新选择某个字段：记录为已编辑并解除该字段的冲突标记。 */
+/**
+ * 用户重新选择某个字段：记录为已编辑，并按当前服务端授权作为新的核对基线、解除该字段的冲突标记。
+ * 未提供 server 时（如纯逻辑调用）只保留原基线。
+ */
 export function markMarketGrant(
   draft: MarketGrantDraft,
   key: MarketGrantKey,
   value: string,
+  server?: { install: boolean; update: boolean },
 ): MarketGrantDraft {
   return {
     ...draft,
     [key]: value === 'allow',
     dirty: { ...draft.dirty, [key]: true },
+    base: server ? { ...draft.base, [key]: server[key] } : draft.base,
     conflict: { ...draft.conflict, [key]: false },
   }
+}
+
+/** 视图中某个插件当前的授权；缺失时按全部逐次确认。重新选择字段时用它确定冲突基线。 */
+export function marketServerGrant(
+  view: MarketPermissionView | null,
+  pluginId: string,
+): { install: boolean; update: boolean } {
+  const plugin = view?.plugins.find((item) => item.id === pluginId)
+  return plugin ? grantPair(plugin) : { install: false, update: false }
 }
 
 /** 存在冲突的字段名（中文），用于提示与禁用保存。 */

@@ -105,6 +105,16 @@ export const sharedPersonaSaveOutcome: {
 }
 
 /**
+ * 结果是否已落后于当前配置：当前配置版本既不等于提交前的基线、也不等于本次结果产生的版本，
+ * 说明期间已有新的配置写入（例如切页重读、同一页面或另一窗口的后续保存/删除）。
+ * 此时旧回执只能用于核对，不得再覆盖较新的列表、当前标记、草稿基线与提示。
+ */
+export function personaOutcomeOutdated(before: string, after: string, current: string): boolean {
+  if (!before || !after || !current) return false
+  return current !== before && current !== after
+}
+
+/**
  * 删除人格的进行中与最终结果：请求可能在切页后完成，挂载中的页面据此继续锁住目标人格、
  * 应用删除后的列表、推进草稿配置版本并显示成功或失败原因。
  */

@@ -28,6 +28,7 @@ import {
   draftPromptRevisionFor,
   matchesPendingCreate,
   pendingForSubmit,
+  personaOutcomeOutdated,
   sameCreateSubmission,
   sharedPersonaCreateDraft,
   sharedPersonaCreateOutcome,
@@ -385,6 +386,15 @@ const saveOutcome = reactive(sharedPersonaSaveOutcome)
 function applySaveOutcome(skipConfig = false) {
   if (saveOutcome.version === saveOutcome.applied) return
   saveOutcome.applied = saveOutcome.version
+  // 结果晚于后续成功操作才到达（如启用回执之后又保存/启用/删除了别人格）：旧回执不再覆盖较新的列表与当前标记。
+  if (
+    personaOutcomeOutdated(
+      saveOutcome.configRevisionBefore,
+      String(saveOutcome.config?.revision ?? ''),
+      String(config.value?.revision ?? ''),
+    )
+  )
+    return
   const id = saveOutcome.id
   const submitted = saveOutcome.submitted
   const saved = saveOutcome.persona
@@ -546,6 +556,15 @@ function applyDeleteOutcome(skipConfig = false) {
     return
   }
   if (deleteOutcome.status !== 'done') return
+  // 删除回执晚于切页后的保存/启用等其他成功操作才到达：当前配置已前进，旧快照不得改回旧列表或旧当前标记。
+  if (
+    personaOutcomeOutdated(
+      deleteOutcome.configRevisionBefore,
+      deleteOutcome.revisionAfter,
+      String(config.value?.revision ?? ''),
+    )
+  )
+    return
   const id = deleteOutcome.id
   const before = deleteOutcome.configRevisionBefore
   const after = deleteOutcome.revisionAfter
@@ -563,7 +582,13 @@ function applyDeleteOutcome(skipConfig = false) {
   if (!skipConfig) {
     if (deleteOutcome.config) applyConfigSnapshot(deleteOutcome.config)
     else void loadConfig()
-    if (selectedId.value === id) selectPersona(String(deleteOutcome.config?.activePersona ?? ''))
+  }
+  // 当前编辑对象被删除或列表尚未选出对象时，自动选中仍存在的当前聊天人格（或列表第一项）。
+  const fallbackConfig = deleteOutcome.config ?? config.value
+  const fallbackList = Array.isArray(fallbackConfig?.personas) ? fallbackConfig.personas : personas.value
+  if (!selectedId.value || !fallbackList.some((item: any) => item.id === selectedId.value)) {
+    const fallback = String(fallbackConfig?.activePersona || fallbackList[0]?.id || '')
+    if (fallback) selectPersona(fallback)
   }
   if (deleteOutcome.notice) setNotice(deleteOutcome.notice)
   emit('refresh')
@@ -1239,6 +1264,15 @@ onMounted(async () => {
   }
   // 保存结果可能在卸载期间到达：挂载时刚读取的列表比旧回执更新，只按内容更新草稿基线与提示，不覆盖当前标记。
   if (saveOutcome.version !== saveOutcome.applied) applySaveOutcome(true)
+  // 重新读取到的配置已不同于上次保存结果（例如另一窗口之后又改过）：过时的保存提示不再显示。
+  if (
+    sharedNotice.text &&
+    saveOutcome.notice &&
+    sharedNotice.text === saveOutcome.notice &&
+    String(config.value?.revision ?? '') !== String(saveOutcome.config?.revision ?? '')
+  ) {
+    sharedNotice.text = ''
+  }
   // 提示最后恢复：创建结果可能在卸载期间到达，返回本页时仍要看得见。
   if (sharedNotice.text) notice.value = sharedNotice.text
 })

@@ -623,3 +623,62 @@ test("AI 商店权限：重读时未编辑字段跟随最新授权，改过的�
   assert.equal(saved.q.update, true);
 });
 
+test("AI 商店权限：重复刷新保留冲突，重新选择按当前服务端授权核对", async () => {
+  const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
+  const view = (install: boolean, update: boolean) => ({
+    revision: "r",
+    plugins: [{ id: "p", name: "P", version: "1", install, update }],
+    requests: [],
+  });
+  // B 看到服务端安装允许，来回切换安装选项后保持「允许」未保存。
+  let drafts = market.mergeMarketGrants({}, view(true, false));
+  drafts = { p: market.markMarketGrant(drafts.p, "install", "confirm", { install: true, update: false }) };
+  drafts = { p: market.markMarketGrant(drafts.p, "install", "allow", { install: true, update: false }) };
+  assert.equal(drafts.p.install, true);
+  assert.equal(drafts.p.dirty.install, true);
+  assert.equal(drafts.p.base.install, true);
+  // A 撤销安装并保存：重读后保留 B 的输入并标出冲突。
+  const once = market.mergeMarketGrants(drafts, view(false, false));
+  assert.equal(once.p.install, true);
+  assert.deepEqual(once.p.conflict, { install: true, update: false });
+  assert.deepEqual(market.marketConflictLabels(once.p), ["自主安装"]);
+  // 再次刷新/收起再开：冲突与基线不得被重置，保存继续被阻止。
+  const twice = market.mergeMarketGrants(once, view(false, false));
+  assert.equal(twice.p.install, true);
+  assert.equal(twice.p.base.install, true);
+  assert.deepEqual(twice.p.conflict, { install: true, update: false });
+  assert.deepEqual(market.marketConflictLabels(twice.p), ["自主安装"]);
+  // 用户重新选择安装：按当前服务端授权作为新基线，冲突解除；再刷新不会复现。
+  const reselected = market.markMarketGrant(
+    twice.p,
+    "install",
+    "confirm",
+    market.marketServerGrant(view(false, false), "p"),
+  );
+  assert.equal(reselected.install, false);
+  assert.equal(reselected.base.install, false);
+  assert.deepEqual(market.marketConflictLabels(reselected), []);
+  const after = market.mergeMarketGrants({ p: reselected }, view(false, false));
+  assert.deepEqual(after.p.conflict, { install: false, update: false });
+  // 决定回执带回撤销后的授权：未编辑字段跟随服务端，只改更新后保存不会顺带重新开启安装。
+  const synced = market.mergeMarketGrants({ p: market.mergeMarketGrants({}, view(true, false)).p }, view(false, false));
+  assert.equal(synced.p.install, false);
+  assert.equal(synced.p.dirty.install, false);
+  const updateOnly = market.markMarketGrant(synced.p, "update", "allow", market.marketServerGrant(view(false, false), "p"));
+  assert.equal(updateOnly.install, false);
+  assert.equal(updateOnly.update, true);
+});
+
+test("人格结果过期判定：旧回执不得覆盖期间发生的更新配置", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  // 页面仍停在提交前的配置版本：正常应用结果。
+  assert.equal(pd.personaOutcomeOutdated("r0", "r1", "r0"), false);
+  // 挂载后重新读取到的版本恰好是本次结果：正常应用。
+  assert.equal(pd.personaOutcomeOutdated("r0", "r1", "r1"), false);
+  // 期间已有后续保存/启用/删除写入（版本既不是提交前也不是本次结果）：旧回执必须丢弃。
+  assert.equal(pd.personaOutcomeOutdated("r0", "r1", "r2"), true);
+  // 缺少基线或结果版本时不做拦截，保留旧行为。
+  assert.equal(pd.personaOutcomeOutdated("", "r1", "r2"), false);
+  assert.equal(pd.personaOutcomeOutdated("r0", "", "r2"), false);
+});
+
