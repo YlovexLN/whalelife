@@ -28,13 +28,11 @@ import {
   draftConfigRevisionFor,
   draftPromptRevisionFor,
   matchesPendingCreate,
-  notePersonaConfigRead,
   notePersonaTargetApplied,
   pendingForSubmit,
   personaOutcomeOutdated,
   personaTargetSuperseded,
   sameCreateSubmission,
-  sharedPersonaConfigReads,
   startPersonaMutation,
   sharedPersonaCreateDraft,
   sharedPersonaCreateOutcome,
@@ -66,8 +64,7 @@ const emit = defineEmits<{ (event: 'refresh'): void }>()
 
 const config = ref<any>(null)
 let configRequestSeq = 0
-/** 已应用的配置读取次数（模块级共享，切页重建不清零）。 */
-const configReads = sharedPersonaConfigReads
+
 
 /** 应用较新的配置快照并使更早的读取响应失效，避免迟到响应覆盖刚创建后的列表与版本。 */
 function applyConfigSnapshot(data: any) {
@@ -270,7 +267,6 @@ async function loadConfig() {
     const data = await api<any>('/api/model-config')
     if (seq !== configRequestSeq) return
     config.value = data
-    notePersonaConfigRead()
     const list = Array.isArray(data?.personas) ? data.personas : []
     if (!selectedId.value || !list.some((item: any) => item.id === selectedId.value)) {
       selectedId.value = data?.activePersona || list[0]?.id || ''
@@ -450,12 +446,6 @@ function applySaveOutcome(skipConfig = false) {
   saveOutcome.applied = saveOutcome.version
   const latestRevision = () =>
     String(config.value?.revision ?? '') || String(saveOutcome.config?.revision ?? '')
-  // 保存等待期间页面又完整读取过配置：以读取到的状态为准，回执自带的旧快照不得覆盖列表、当前标记与提示
-  // （例如另一窗口已切回别人格，而这条回执是更早那次启用的结果）。仅推进该人格的草稿基线。
-  if (saveOutcome.readsAtIssue > 0 && configReads.count > saveOutcome.readsAtIssue) {
-    if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline(latestRevision())
-    return
-  }
   // 已有更晚发起的操作结果先被应用（配置版本可能因内容回到原值而相同）：旧回执不得覆盖较新的列表与当前标记。
   if (!applyPersonaMutation(saveOutcome.seq)) {
     if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline(latestRevision())
@@ -557,7 +547,6 @@ async function saveSelected(activate: boolean) {
     return
   }
   const seq = startPersonaMutation()
-  const readsAtIssue = configReads.count
   saving.value = true
   error.value = ''
   setNotice('')
@@ -568,23 +557,84 @@ async function saveSelected(activate: boolean) {
     model: editModel.value || null,
     prompt: prompt.value,
   }
-  try {
-    const result = await post<any>('/api/persona/config', {
+  const submittedModel = submitted.model
+  const submittedPrompt = submitted.prompt
+  // 冲突核对基线：编辑前载入的正文/名称/模型。磁盘仍与基线一致，说明只是整份配置版本被别处推进。
+  const baselineName = originalName.value.trim()
+  const baselineModel = originalModel.value || null
+  const baselinePrompt = originalPrompt.value
+  let promptRev = promptRevision.value
+  let cfgRev = configRevision.value
+  const send = () =>
+    post<any>('/api/persona/config', {
       id: targetId,
       name: trimmedName,
-      model: editModel.value || null,
-      prompt: prompt.value,
-      revision: promptRevision.value,
-      configRevision: configRevision.value,
+      model: submittedModel,
+      prompt: submittedPrompt,
+      revision: promptRev,
+      configRevision: cfgRev,
       activate,
     })
+  try {
+    // 提交前核对一次配置版本：整份配置可能被别处推进（如另一窗口启用别人格），而该人格的正文/名称/模型
+    // 仍是编辑前的基线。此时直接带上最新版本，避免正常补写被误判成 409；磁盘内容已被改过则保持旧版本触发冲突。
+    try {
+      const latestConfig = await api<any>('/api/model-config')
+      if (latestConfig?.revision && latestConfig.revision !== cfgRev) {
+        const meta = (Array.isArray(latestConfig.personas) ? latestConfig.personas : []).find(
+          (item: any) => item?.id === targetId,
+        )
+        const metaSame =
+          !!meta &&
+          String(meta.name ?? '') === baselineName &&
+          (typeof meta.model === 'string' ? meta.model : '') === (baselineModel ?? '')
+        if (metaSame) {
+          const latestPersona = await api<any>('/api/persona?id=' + encodeURIComponent(targetId))
+          if (String(latestPersona?.prompt ?? '') === baselinePrompt && latestPersona?.revision) {
+            cfgRev = String(latestConfig.revision)
+            promptRev = String(latestPersona.revision)
+            if (selectedId.value === targetId && loadedPersonaId.value === targetId) {
+              configRevision.value = cfgRev
+              promptRevision.value = promptRev
+            }
+          }
+        }
+      }
+    } catch {
+      // 核对失败不影响正常提交，仍按原版本发送，由主干决定是否冲突。
+    }
+    let result: any
+    try {
+      result = await send()
+    } catch (first: any) {
+      if (first?.status !== 409) throw first
+      // 409 可能只是整份配置的版本被别处推进（例如另一窗口启用了别人格），而该人格的正文与名称/模型
+      // 仍是我们编辑前的基线：这不是真正的正文冲突，用最新版本重试一次；若磁盘内容已被改过则保持 409。
+      const latestConfig = await api<any>('/api/model-config')
+      const latestPersona = await api<any>('/api/persona?id=' + encodeURIComponent(targetId))
+      const meta = (Array.isArray(latestConfig?.personas) ? latestConfig.personas : []).find(
+        (item: any) => item?.id === targetId,
+      )
+      const sameContent =
+        String(latestPersona?.prompt ?? '') === baselinePrompt &&
+        !!meta &&
+        String(meta.name ?? '') === baselineName &&
+        (typeof meta.model === 'string' ? meta.model : '') === (baselineModel ?? '')
+      if (!sameContent || !latestConfig?.revision || !latestPersona?.revision) throw first
+      cfgRev = String(latestConfig.revision)
+      promptRev = String(latestPersona.revision)
+      if (selectedId.value === targetId && loadedPersonaId.value === targetId) {
+        configRevision.value = cfgRev
+        promptRevision.value = promptRev
+      }
+      result = await send()
+    }
     const savedName = String(result?.persona?.name ?? trimmedName)
     const notice = activate
       ? '已保存并启用「' + savedName + '」，继续使用当前会话。'
       : '人格配置已保存。'
     // 结果写入共享状态：发起页可能已经卸载，当前挂载的页面据此同步配置版本、当前标记与基线。
     saveOutcome.seq = seq
-    saveOutcome.readsAtIssue = readsAtIssue
     saveOutcome.id = targetId
     saveOutcome.config = result?.config ?? null
     saveOutcome.persona = result?.persona ?? null
