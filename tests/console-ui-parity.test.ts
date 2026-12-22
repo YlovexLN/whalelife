@@ -624,6 +624,47 @@ test("AI 商店权限：重读时未编辑字段跟随最新授权，改过的�
   assert.equal(saved.q.update, true);
 });
 
+test("AI 商店权限：过期的保存回执只确认已保存字段，不回填旧授权也不清掉有效冲突", async () => {
+  const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
+  const view = (install: boolean, update: boolean, version = "1") => ({
+    revision: "r",
+    plugins: [{ id: "p", name: "P", version, install, update }],
+    requests: [],
+  });
+  // B 把更新改为每次确认并保存（服务端先变为允许/确认），回执未到时 A 又撤销了安装。
+  let drafts = market.mergeMarketGrants({}, view(true, true));
+  drafts = { p: market.markMarketGrant(drafts.p, "update", "confirm") };
+  const submitted = { install: drafts.p.install, update: drafts.p.update };
+  const saved = view(true, false); // B 这次保存回执里的服务端状态
+  const latest = view(false, false); // B 随后刷新读到 A 撤销后的状态
+  drafts = market.mergeMarketGrants(drafts, latest);
+  assert.deepEqual(drafts.p.conflict, { install: false, update: true });
+  // 迟到的 B 保存回执：更新字段已保存，清掉它的脏标记与冲突，但值取最新视图（确认），不能把安装旧值写回。
+  drafts = market.acknowledgeMarketGrant(drafts, latest, saved, "p", submitted);
+  assert.deepEqual(drafts.p, {
+    version: "1",
+    install: false,
+    update: false,
+    dirty: { install: false, update: false },
+    base: { install: false, update: false },
+    conflict: { install: false, update: false },
+  });
+  // 只开更新后提交的是最新撤销后的状态，不会重新授予安装。
+  const only = market.markMarketGrant(drafts.p, "update", "allow", market.marketServerGrant(latest, "p"));
+  assert.equal(only.install, false);
+  assert.equal(only.update, true);
+  // 申请插件已升级到 v2：v1 的迟到回执不得改动 v2 草稿。
+  const v2 = view(false, false, "2");
+  const v2Drafts = market.mergeMarketGrants(drafts, v2);
+  assert.equal(market.acknowledgeMarketGrant(v2Drafts, v2, saved, "p", submitted).p, v2Drafts.p);
+  // 等待期间用户又改了该字段：迟到的旧回执不能清掉新的未保存输入。
+  let reedited = market.mergeMarketGrants({}, view(false, false));
+  reedited = { p: market.markMarketGrant(reedited.p, "update", "allow") };
+  const kept = market.acknowledgeMarketGrant(reedited, view(false, false), view(false, false), "p", { install: false, update: false });
+  assert.equal(kept.p.update, true);
+  assert.equal(kept.p.dirty.update, true);
+});
+
 test("AI 商店权限：重复刷新保留冲突，重新选择按当前服务端授权核对", async () => {
   const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
   const view = (install: boolean, update: boolean) => ({

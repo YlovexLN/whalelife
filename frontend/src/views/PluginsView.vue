@@ -19,6 +19,7 @@ import Select from '@/components/ui/Select.vue'
 import { api, post } from '@/lib/api'
 import {
   acceptMarketResponse,
+  acknowledgeMarketGrant,
   applyMarketGrant,
   marketActionLabels,
   marketConflictLabels,
@@ -398,6 +399,7 @@ async function saveMarketPermission(pluginId: string) {
     return
   }
   const draft = marketDraftFor(pluginId)
+  const submitted = { install: draft.install, update: draft.update }
   const seq = startMarketResponse(marketOrder)
   marketBusy.value = 'save:' + pluginId
   marketError.value = ''
@@ -412,9 +414,15 @@ async function saveMarketPermission(pluginId: string) {
       revision: view.revision,
     })
     if (!acceptMarketResponse(seq, marketOrder)) {
-      // 保存已经写入，只是有更晚发起的视图先被应用：这一行以回执里的服务端值为新基线，
-      // 清掉本次提交的脏标记与冲突，避免之后只改另一项时又把已撤销的字段提交回去。
-      marketDrafts.value = applyMarketGrant(marketDrafts.value, next, pluginId)
+      // 保存已经写入，只是有更晚发起的读取/操作先被应用：不能再用旧回执重填整行
+      // （否则会把别处已撤销的授权带回来，或清掉仍有效的冲突），只按字段确认已保存的提交。
+      marketDrafts.value = acknowledgeMarketGrant(
+        marketDrafts.value,
+        marketView.value,
+        next,
+        pluginId,
+        submitted,
+      )
       marketNotice.value = '已保存「' + (plugin.name || pluginId) + '」的 AI 商店权限。'
       return
     }

@@ -171,6 +171,44 @@ export function applyMarketGrant(
 }
 
 /**
+ * 保存成功但回执已被更晚发起的视图超过（过期）时，只确认「这次提交的字段已经写入」，
+ * 不把旧回执里的服务端值写回页面：已清除的脏标记按字段处理，但仍以最新视图的授权为准，
+ * 不撤销用户之后的新编辑，也不清除仍有依据的冲突。
+ */
+export function acknowledgeMarketGrant(
+  previous: Record<string, MarketGrantDraft>,
+  latest: MarketPermissionView | null,
+  saved: MarketPermissionView | null,
+  pluginId: string,
+  submitted: { install: boolean; update: boolean },
+): Record<string, MarketGrantDraft> {
+  const draft = previous[pluginId]
+  const savedPlugin = saved?.plugins?.find((item) => item.id === pluginId)
+  if (!draft || !savedPlugin) return previous
+  if (draft.version && savedPlugin.version && draft.version !== savedPlugin.version) return previous
+  const latestPlugin = latest?.plugins?.find((item) => item.id === pluginId)
+  if (!latestPlugin) return previous
+  const savedPair = grantPair(savedPlugin)
+  const latestPair = grantPair(latestPlugin)
+  const next: MarketGrantDraft = {
+    ...draft,
+    dirty: { ...draft.dirty },
+    base: { ...draft.base },
+    conflict: { ...draft.conflict },
+  }
+  for (const key of ['install', 'update'] as MarketGrantKey[]) {
+    if (!draft.dirty[key]) continue
+    // 只有仍是这次提交的那个值才是已保存字段；等待期间用户又改成别的值则继续保留为未保存输入。
+    if (draft[key] !== submitted[key] || savedPair[key] !== submitted[key]) continue
+    next[key] = latestPair[key]
+    next.dirty[key] = false
+    next.conflict[key] = false
+    next.base[key] = latestPair[key]
+  }
+  return { ...previous, [pluginId]: next }
+}
+
+/**
  * 用户重新选择某个字段：记录为已编辑，并按当前服务端授权作为新的核对基线、解除该字段的冲突标记。
  * 未提供 server 时（如纯逻辑调用）只保留原基线。
  */

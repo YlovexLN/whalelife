@@ -394,7 +394,7 @@ const saveOutcome = reactive(sharedPersonaSaveOutcome)
  * 补写必须能基于保存后的正文版本继续提交，否则会出现已保存却被 409 拒绝的情况。
  * 若期间有别的窗口真实改过正文，磁盘版本已不同，保存仍会按冲突被拒绝。
  */
-function reconcileSavedBaseline(freshConfigRevision: string) {
+function reconcileSavedBaseline() {
   const id = saveOutcome.id
   const submitted = saveOutcome.submitted
   const saved = saveOutcome.persona
@@ -416,7 +416,8 @@ function reconcileSavedBaseline(freshConfigRevision: string) {
     draft.originalModel = savedModel
     draft.originalPrompt = savedPrompt
     if (savedRevision) draft.promptRevision = savedRevision
-    if (freshConfigRevision) draft.configRevision = freshConfigRevision
+    // 不把本次旧回执对应的配置版本套到当前基线：配置可能已被别的窗口推进，
+    // 留着原版本让保存前的核对按最新名称/模型/正文决定能否只合并正文，否则返回 409 保留草稿。
     refreshDraftIds()
   } else if (draft) {
     discardDraft(id)
@@ -430,7 +431,7 @@ function reconcileSavedBaseline(freshConfigRevision: string) {
   originalModel.value = savedModel
   originalPrompt.value = savedPrompt
   if (savedRevision) promptRevision.value = savedRevision
-  if (freshConfigRevision) configRevision.value = freshConfigRevision
+  // configRevision 保持原值，不能把旧回执的字段配上较新的配置版本。
   if (formNewer) {
     // 保存等待期间（或切页重建后）又补写了：保留输入，只把基线推进到本次保存结果。
     syncLoadedDraft()
@@ -444,11 +445,9 @@ function reconcileSavedBaseline(freshConfigRevision: string) {
 function applySaveOutcome(skipConfig = false) {
   if (saveOutcome.version === saveOutcome.applied) return
   saveOutcome.applied = saveOutcome.version
-  const latestRevision = () =>
-    String(config.value?.revision ?? '') || String(saveOutcome.config?.revision ?? '')
   // 已有更晚发起的操作结果先被应用（配置版本可能因内容回到原值而相同）：旧回执不得覆盖较新的列表与当前标记。
   if (!applyPersonaMutation(saveOutcome.seq)) {
-    if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline(latestRevision())
+    if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline()
     return
   }
   // 结果晚于后续成功操作才到达（如启用回执之后又保存/启用/删除了别人格）：旧回执不再覆盖较新的列表与当前标记。
@@ -459,7 +458,7 @@ function applySaveOutcome(skipConfig = false) {
       String(config.value?.revision ?? ''),
     )
   ) {
-    if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline(latestRevision())
+    if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline()
     return
   }
   const id = saveOutcome.id
