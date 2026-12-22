@@ -18,6 +18,7 @@ import Icon from '@/components/ui/Icon.vue'
 import Select from '@/components/ui/Select.vue'
 import { api, post } from '@/lib/api'
 import {
+  acceptMarketResponse,
   applyMarketGrant,
   marketActionLabels,
   marketConflictLabels,
@@ -28,6 +29,7 @@ import {
   marketRequestStatus,
   marketServerGrant,
   mergeMarketGrants,
+  startMarketResponse,
   type MarketGrantDraft,
   type MarketGrantKey,
   type MarketPermissionRequest,
@@ -309,14 +311,18 @@ const marketReview = computed<MarketPermissionRequest | null>(() => {
 })
 const marketReviewPending = computed(() => !!marketReview.value && marketRequestPending(marketReview.value))
 
-/** 服务器确认写入某个插件后，只同步这一行的草稿，保留其他行尚未保存的选择。 */
-function applyMarketPlugin(view: MarketPermissionView | null, pluginId: string) {
-  marketDrafts.value = applyMarketGrant(marketDrafts.value, view, pluginId)
-}
+// 面板读取、保存与决定都会带回整份授权视图，响应可能乱序到达：只接受不比已应用结果更早的视图。
+const marketOrder = { started: 0, applied: 0 }
 
-/** 面板载入/刷新：按字段合并，未编辑字段跟随最新授权，改过的字段保留并标出冲突。 */
-function syncMarketDrafts(view: MarketPermissionView | null) {
-  marketDrafts.value = mergeMarketGrants(marketDrafts.value, view)
+/**
+ * 应用一份服务端视图：未编辑字段跟随最新授权，改过未保存的字段保留并核对冲突。
+ * 传入 pluginId 表示这是该插件的保存回执：再把这一行重置为服务端值（其他行的未保存选择不受影响）。
+ */
+function applyMarketView(view: MarketPermissionView | null, pluginId = '') {
+  marketView.value = view
+  const merged = mergeMarketGrants(marketDrafts.value, view)
+  marketDrafts.value = pluginId ? applyMarketGrant(merged, view, pluginId) : merged
+  syncMarketReview(view)
 }
 
 function marketConflictFields(pluginId: string): string[] {
@@ -330,11 +336,12 @@ function syncMarketReview(view: MarketPermissionView | null) {
 }
 
 async function refreshMarketplaceView() {
+  const seq = startMarketResponse(marketOrder)
   try {
     const view = await api<MarketPermissionView>('/api/marketplace')
-    marketView.value = view
-    syncMarketDrafts(view)
-    syncMarketReview(view)
+    // 更早发起、更晚返回的旧视图（例如撤销前发出的顶栏刷新）不得覆盖已应用的新授权。
+    if (!acceptMarketResponse(seq, marketOrder)) return
+    applyMarketView(view)
   } catch {
     // 保留上层错误提示，刷新失败不覆盖。
   }
@@ -342,13 +349,13 @@ async function refreshMarketplaceView() {
 
 async function loadMarketplace() {
   if (marketLoading.value) return
+  const seq = startMarketResponse(marketOrder)
   marketLoading.value = true
   marketError.value = ''
   try {
     const view = await api<MarketPermissionView>('/api/marketplace')
-    marketView.value = view
-    syncMarketDrafts(view)
-    syncMarketReview(view)
+    if (!acceptMarketResponse(seq, marketOrder)) return
+    applyMarketView(view)
   } catch (caught: any) {
     marketError.value = String(caught?.message ?? '无法读取 AI 商店权限')
   } finally {
@@ -390,6 +397,7 @@ async function saveMarketPermission(pluginId: string) {
     return
   }
   const draft = marketDraftFor(pluginId)
+  const seq = startMarketResponse(marketOrder)
   marketBusy.value = 'save:' + pluginId
   marketError.value = ''
   marketNotice.value = ''
@@ -402,9 +410,14 @@ async function saveMarketPermission(pluginId: string) {
       update: draft.update,
       revision: view.revision,
     })
-    marketView.value = next
-    // 只回填本次保存的这一行；其他插件尚未保存的下拉选择保持原样。
-    applyMarketPlugin(next, pluginId)
+    if (!acceptMarketResponse(seq, marketOrder)) {
+      // 已有更晚发起的视图先被应用：保存已写入，重读一次让视图与草稿收敛。
+      void refreshMarketplaceView()
+      marketNotice.value = '已保存「' + (plugin.name || pluginId) + '」的 AI 商店权限。'
+      return
+    }
+    // 回填保存结果：本行重置为服务端值，其他行未编辑字段跟随最新授权、未保存选择与冲突按字段合并。
+    applyMarketView(next, pluginId)
     marketNotice.value = '已保存「' + (plugin.name || pluginId) + '」的 AI 商店权限。'
   } catch (caught: any) {
     const message = String(caught?.message ?? '保存权限失败')
@@ -417,6 +430,7 @@ async function saveMarketPermission(pluginId: string) {
 
 async function decideMarketRequest(requestId: string, approve: boolean) {
   if (!marketplaceTab || marketBusy.value) return
+  const seq = startMarketResponse(marketOrder)
   marketBusy.value = 'decide:' + requestId
   marketError.value = ''
   marketNotice.value = ''
@@ -426,9 +440,12 @@ async function decideMarketRequest(requestId: string, approve: boolean) {
       requestId,
       approve,
     })
-    marketView.value = next
+    if (!acceptMarketResponse(seq, marketOrder)) {
+      void refreshMarketplaceView()
+      return
+    }
     // 决定回执带回了最新授权：未编辑字段跟随服务端（撤销的权限不会被旧草稿重新提交），改过未保存的字段保留并核对冲突。
-    syncMarketDrafts(next)
+    applyMarketView(next)
     // 按本次申请 ID 的实际状态与消息提示，失败/完成不能继续显示「正在执行」。
     const decided = next.requests?.find((item) => item.requestId === requestId)
     marketNotice.value = marketDecisionNotice(decided, approve)

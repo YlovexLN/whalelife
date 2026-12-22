@@ -191,6 +191,28 @@ export function marketServerGrant(
   return plugin ? grantPair(plugin) : { install: false, update: false }
 }
 
+/**
+ * 商店权限视图请求的发起顺序与已应用序号：刷新、保存、决定都可能乱序到达，
+ * 更早发起、更晚返回的旧视图不得覆盖已经应用的新授权状态。
+ */
+export interface MarketResponseOrder {
+  started: number
+  applied: number
+}
+
+/** 发起一次会带回授权视图的请求（读取、保存、决定），领取递增序号。 */
+export function startMarketResponse(order: MarketResponseOrder): number {
+  order.started += 1
+  return order.started
+}
+
+/** 是否接受这份响应视图：已有更晚发起的请求结果先被应用时返回 false（过期）。 */
+export function acceptMarketResponse(seq: number, order: MarketResponseOrder): boolean {
+  if (seq < order.applied) return false
+  if (seq > order.applied) order.applied = seq
+  return true
+}
+
 /** 存在冲突的字段名（中文），用于提示与禁用保存。 */
 export function marketConflictLabels(draft: MarketGrantDraft | undefined): string[] {
   if (!draft) return []

@@ -23,6 +23,7 @@ import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import { navigate } from '@/lib/router'
 import {
+  applyPersonaMutation,
   createFailureAction,
   draftConfigRevisionFor,
   draftPromptRevisionFor,
@@ -30,6 +31,7 @@ import {
   pendingForSubmit,
   personaOutcomeOutdated,
   sameCreateSubmission,
+  startPersonaMutation,
   sharedPersonaCreateDraft,
   sharedPersonaCreateOutcome,
   sharedPersonaDelete,
@@ -386,6 +388,8 @@ const saveOutcome = reactive(sharedPersonaSaveOutcome)
 function applySaveOutcome(skipConfig = false) {
   if (saveOutcome.version === saveOutcome.applied) return
   saveOutcome.applied = saveOutcome.version
+  // 已有更晚发起的操作结果先被应用（配置版本可能因内容回到原值而相同）：旧回执不得覆盖较新的列表与当前标记。
+  if (!applyPersonaMutation(saveOutcome.seq)) return
   // 结果晚于后续成功操作才到达（如启用回执之后又保存/启用/删除了别人格）：旧回执不再覆盖较新的列表与当前标记。
   if (
     personaOutcomeOutdated(
@@ -478,6 +482,7 @@ async function saveSelected(activate: boolean) {
     error.value = '请填写人格名称。'
     return
   }
+  const seq = startPersonaMutation()
   saving.value = true
   error.value = ''
   setNotice('')
@@ -503,6 +508,7 @@ async function saveSelected(activate: boolean) {
       ? '已保存并启用「' + savedName + '」，继续使用当前会话。'
       : '人格配置已保存。'
     // 结果写入共享状态：发起页可能已经卸载，当前挂载的页面据此同步配置版本、当前标记与基线。
+    saveOutcome.seq = seq
     saveOutcome.id = targetId
     saveOutcome.config = result?.config ?? null
     saveOutcome.persona = result?.persona ?? null
@@ -556,6 +562,8 @@ function applyDeleteOutcome(skipConfig = false) {
     return
   }
   if (deleteOutcome.status !== 'done') return
+  // 已有更晚发起的操作结果先被应用：旧删除回执不得改回旧列表或旧当前标记。
+  if (!applyPersonaMutation(deleteOutcome.seq)) return
   // 删除回执晚于切页后的保存/启用等其他成功操作才到达：当前配置已前进，旧快照不得改回旧列表或旧当前标记。
   if (
     personaOutcomeOutdated(
@@ -602,6 +610,7 @@ watch(
 async function performDelete() {
   const target = selected.value
   if (!target || deleting.value || deleteOutcome.status === 'pending' || !canDeleteSelected()) return
+  const seq = startPersonaMutation()
   deleting.value = true
   error.value = ''
   const configRevisionBefore = String(config.value?.revision ?? '')
@@ -624,6 +633,7 @@ async function performDelete() {
       confirmed: true,
     })
     deleteConfirm.value = false
+    deleteOutcome.seq = seq
     deleteOutcome.status = 'done'
     deleteOutcome.config = nextConfig ?? null
     deleteOutcome.revisionAfter = String(nextConfig?.revision ?? '')

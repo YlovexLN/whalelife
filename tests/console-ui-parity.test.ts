@@ -669,6 +669,35 @@ test("AI 商店权限：重复刷新保留冲突，重新选择按当前服务�
   assert.equal(updateOnly.update, true);
 });
 
+test("商店权限响应顺序：更早发起、更晚返回的旧视图不得覆盖已应用的新授权", async () => {
+  const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
+  const order = { started: 0, applied: 0 };
+  // 顶栏刷新先发出（1），刷新申请（2）后发出并先返回、应用。
+  const oldRefresh = market.startMarketResponse(order);
+  const freshRefresh = market.startMarketResponse(order);
+  assert.equal(market.acceptMarketResponse(freshRefresh, order), true);
+  // 旧刷新响应随后到达：必须丢弃，不能把撤销前的安装授权写回草稿。
+  assert.equal(market.acceptMarketResponse(oldRefresh, order), false);
+  // 之后发起的保存回执仍然可以应用。
+  const save = market.startMarketResponse(order);
+  assert.equal(market.acceptMarketResponse(save, order), true);
+});
+
+test("人格变更顺序：配置版本回到旧值时仍按操作先后丢弃旧回执", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const order = { started: 0, applied: 0 };
+  // 先启用乙（seq1），再切页后启用甲（seq2）；内容哈希可能回到原值（R0 → R1 → R0），版本判定失效。
+  const first = pd.startPersonaMutation(order);
+  const second = pd.startPersonaMutation(order);
+  assert.equal(pd.personaOutcomeOutdated("R0", "R1", "R0"), false);
+  // 后一次操作先应用（登记 seq2），旧回执（seq1）即使版本相同也必须丢弃。
+  assert.equal(pd.applyPersonaMutation(second, order), true);
+  assert.equal(pd.applyPersonaMutation(first, order), false);
+  assert.equal(order.applied, second);
+  // 没有序号的结果（旧数据）不拦截。
+  assert.equal(pd.applyPersonaMutation(0, order), true);
+});
+
 test("人格结果过期判定：旧回执不得覆盖期间发生的更新配置", async () => {
   const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
   // 页面仍停在提交前的配置版本：正常应用结果。

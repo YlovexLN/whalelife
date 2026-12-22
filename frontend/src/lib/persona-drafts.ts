@@ -87,6 +87,7 @@ export interface PersonaSaveSubmission {
 export const sharedPersonaSaveOutcome: {
   version: number
   applied: number
+  seq: number
   id: string
   config: any
   persona: any
@@ -96,6 +97,7 @@ export const sharedPersonaSaveOutcome: {
 } = {
   version: 0,
   applied: 0,
+  seq: 0,
   id: '',
   config: null,
   persona: null,
@@ -115,12 +117,38 @@ export function personaOutcomeOutdated(before: string, after: string, current: s
 }
 
 /**
+ * 同一页面内人格变更操作（保存/启用/删除）的发起顺序与已应用序号。
+ * 配置版本是内容哈希，来回切换人格或改回原内容时版本可能回到旧值，不能只靠版本判断新旧；
+ * 更晚发起的操作结果先被应用后，旧回执必须丢弃，不得再改回旧列表、当前标记与提示。
+ */
+export interface PersonaMutationOrder {
+  started: number
+  applied: number
+}
+export const sharedPersonaMutationOrder: PersonaMutationOrder = { started: 0, applied: 0 }
+
+/** 开始一次人格变更操作（保存/启用/删除），领取递增序号。 */
+export function startPersonaMutation(order: PersonaMutationOrder = sharedPersonaMutationOrder): number {
+  order.started += 1
+  return order.started
+}
+
+/** 应用结果前核对：已有更晚发起的操作结果先被应用时返回 false（过期），否则登记为已应用。 */
+export function applyPersonaMutation(seq: number, order: PersonaMutationOrder = sharedPersonaMutationOrder): boolean {
+  if (seq <= 0) return true
+  if (seq < order.applied) return false
+  if (seq > order.applied) order.applied = seq
+  return true
+}
+
+/**
  * 删除人格的进行中与最终结果：请求可能在切页后完成，挂载中的页面据此继续锁住目标人格、
  * 应用删除后的列表、推进草稿配置版本并显示成功或失败原因。
  */
 export const sharedPersonaDelete: {
   version: number
   applied: number
+  seq: number
   status: 'idle' | 'pending' | 'done' | 'failed'
   id: string
   name: string
@@ -132,6 +160,7 @@ export const sharedPersonaDelete: {
 } = {
   version: 0,
   applied: 0,
+  seq: 0,
   status: 'idle',
   id: '',
   name: '',
