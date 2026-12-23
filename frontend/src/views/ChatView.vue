@@ -100,6 +100,27 @@ const connection = ref<"connecting" | "open" | "closed">("connecting")
 const nearBottom = ref(true)
 // 输入区附件与拖拽状态。
 const attachments = ref<Attachment[]>([])
+// 图片放大预览：待发缩略图、待确认附件与消息图片共用同一灯箱，Escape 或点背景关闭。
+const imagePreviewSrc = ref("")
+function openImagePreview(src: string) {
+  if (src) imagePreviewSrc.value = src
+}
+function closeImagePreview() {
+  imagePreviewSrc.value = ""
+}
+function onImagePreviewKeydown(event: KeyboardEvent) {
+  if (event.key !== "Escape" || !imagePreviewSrc.value) return
+  event.preventDefault()
+  closeImagePreview()
+}
+function onChatImageClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null
+  if (!target || typeof target.closest !== "function") return
+  const img = target.closest("img") as HTMLImageElement | null
+  if (!img) return
+  if (!img.hasAttribute("data-zoomable-image") && !img.closest("[data-zoomable-images]")) return
+  if (img.src) openImagePreview(img.src)
+}
 const attachError = ref("")
 const dragActive = ref(false)
 // 读图是异步的：按会话计数，读图未完成时不允许提交，避免只发出文字。
@@ -1637,6 +1658,7 @@ function onWindowFocus() {
 onMounted(() => {
   window.addEventListener("resize", onResize)
   window.addEventListener("focus", onWindowFocus)
+  window.addEventListener("keydown", onImagePreviewKeydown)
   nextTick().then(() => {
     if (disposed) return
     measure()
@@ -1653,6 +1675,8 @@ onUnmounted(() => {
   disposed = true
   window.removeEventListener("resize", onResize)
   window.removeEventListener("focus", onWindowFocus)
+  window.removeEventListener("keydown", onImagePreviewKeydown)
+  imagePreviewSrc.value = ""
   if (resizeObserver) {
     resizeObserver.disconnect()
     resizeObserver = undefined
@@ -1693,7 +1717,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div :ref="setRootEl" class="flex min-w-0 flex-col">
+  <div :ref="setRootEl" class="flex min-w-0 flex-col" @click="onChatImageClick">
     <PageHeader eyebrow="工作空间" title="对话" description="选择会话查看历史，或直接发送消息开始新的对话。">
       <template #actions>
         <Badge variant="secondary" class="hidden tabular-nums sm:inline-flex">{{ sessions.length }} 个会话</Badge>
@@ -1905,11 +1929,11 @@ onUnmounted(() => {
                       <span class="min-w-0 break-all">{{ part.value }}</span>
                     </div>
                   </template>
-                  <div v-else-if="message.role === 'assistant'" class="markdown min-w-0 break-words" v-html="renderMarkdown(part.value)"></div>
+                  <div v-else-if="message.role === 'assistant'" class="markdown min-w-0 break-words" data-zoomable-images v-html="renderMarkdown(part.value)"></div>
                   <div v-else class="min-w-0 whitespace-pre-wrap break-words">{{ part.value }}</div>
                 </template>
                 <div v-if="message.images && message.images.length" class="mt-1 flex flex-wrap gap-1.5">
-                  <img v-for="(src, imageIndex) in message.images" :key="imageIndex" :src="src" alt="图片" class="size-20 rounded-md border border-border object-cover" />
+                  <img v-for="(src, imageIndex) in message.images" :key="imageIndex" :src="src" alt="图片" data-zoomable-image class="size-20 cursor-zoom-in rounded-md border border-border object-cover" />
                 </div>
               </div>
             </div>
@@ -1952,7 +1976,7 @@ onUnmounted(() => {
                       <span class="min-w-0 break-all">{{ part.value }}</span>
                     </div>
                   </template>
-                  <div v-else class="markdown min-w-0 break-words" v-html="renderMarkdown(part.value)"></div>
+                  <div v-else class="markdown min-w-0 break-words" data-zoomable-images v-html="renderMarkdown(part.value)"></div>
                 </template>
               </div>
               <p v-else class="animate-pulse text-xs text-muted-foreground">正在思考…</p>
@@ -2048,7 +2072,8 @@ onUnmounted(() => {
                 :key="img.id"
                 :src="img.dataUrl"
                 :alt="img.name || '待确认图片'"
-                class="size-12 rounded-md border border-border object-cover"
+                data-zoomable-image
+                class="size-12 cursor-zoom-in rounded-md border border-border object-cover"
               />
             </div>
             <div class="flex flex-wrap items-center gap-2">
@@ -2060,7 +2085,7 @@ onUnmounted(() => {
 
         <div v-if="attachments.length" class="mb-2 flex flex-wrap gap-2">
           <div v-for="att in attachments" :key="att.id" class="relative size-16 overflow-hidden rounded-lg border border-border bg-muted">
-            <img :src="att.dataUrl" :alt="att.name" class="size-full object-cover" />
+            <img :src="att.dataUrl" :alt="att.name" data-zoomable-image class="size-full cursor-zoom-in object-cover" />
             <button
               type="button"
               data-hit="compact"
@@ -2111,5 +2136,25 @@ onUnmounted(() => {
         </div>
       </div>
     </section>
+    <Teleport to="body">
+      <div
+        v-if="imagePreviewSrc"
+        class="image-zoom fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm"
+        role="dialog"
+        aria-modal="true"
+        aria-label="图片预览"
+        @click.self="closeImagePreview"
+      >
+        <img :src="imagePreviewSrc" alt="图片预览" class="max-h-[88vh] max-w-[92vw] rounded-lg object-contain shadow-2xl" />
+        <button
+          type="button"
+          aria-label="关闭图片预览"
+          class="absolute right-3 top-3 grid size-9 place-items-center rounded-full bg-black/60 text-white hover:bg-black/80"
+          @click="closeImagePreview"
+        >
+          <Icon name="plus" class="size-5 rotate-45" />
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>

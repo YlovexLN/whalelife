@@ -841,3 +841,46 @@ test("人格结果过期判定：旧回执不得覆盖期间发生的更新配�
   assert.equal(pd.personaOutcomeOutdated("r0", "", "r2"), false);
 });
 
+test("人格配置读取：模块级读取代号跨页面重建仍能识别保存后的重新读取", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const reads = { seq: 0 };
+  const atSubmit = pd.personaConfigReadSeq(reads);
+  assert.equal(pd.personaSaveKeptLatestList({ readAtSubmit: atSubmit, readNow: pd.personaConfigReadSeq(reads) }), false);
+  pd.notePersonaConfigRead(reads);
+  // 页面重建后局部计数即使同为 1，模块级代号已变：不能用旧回执覆盖较新列表。
+  assert.equal(pd.personaSaveKeptLatestList({ readAtSubmit: atSubmit, readNow: pd.personaConfigReadSeq(reads) }), true);
+  assert.equal(pd.personaSaveKeptLatestList({ readAtSubmit: atSubmit, readNow: atSubmit, reading: true }), true);
+  assert.equal(pd.personaSaveKeptLatestList({ skipConfig: true, readAtSubmit: atSubmit, readNow: atSubmit }), true);
+});
+
+test("人格保存回执按字段合并：只补写正文不覆盖最新列表的名称和模型", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const submitted = { name: "合成乙更名", model: "chat", prompt: "初始乙" };
+  const saved = { name: "合成乙更名", model: "chat", prompt: "初始乙" };
+  // 重建页面后恢复的是已提交的旧草稿，最新列表已被另一窗口恢复为原名/默认模型。
+  const latest = { name: "合成乙", model: "", prompt: "初始乙" };
+  const old = { name: "合成乙更名", model: "chat", prompt: "初始乙" };
+  assert.deepEqual(pd.mergePersonaSavedFields(old, submitted, saved, latest, true), {
+    name: "合成乙",
+    model: "",
+    prompt: "初始乙",
+  });
+  // 保存后在正文里补写的新内容保留，名称/模型仍跟随最新列表。
+  assert.deepEqual(pd.mergePersonaSavedFields({ ...old, prompt: "仅改乙正文" }, submitted, saved, latest, true), {
+    name: "合成乙",
+    model: "",
+    prompt: "仅改乙正文",
+  });
+  // 用户确实又在保存后改了名称：保留其输入，不能拿最新列表覆盖新编辑。
+  assert.equal(
+    pd.mergePersonaSavedFields({ name: "再次改名", model: "chat", prompt: "初始乙" }, submitted, saved, latest, true).name,
+    "再次改名",
+  );
+  // 未重读列表的正常回执：表单仍等于提交值时采用回执中的服务端字段。
+  assert.deepEqual(pd.mergePersonaSavedFields(old, submitted, saved, latest, false), {
+    name: "合成乙更名",
+    model: "chat",
+    prompt: "初始乙",
+  });
+});
+

@@ -93,8 +93,8 @@ export const sharedPersonaSaveOutcome: {
   persona: any
   submitted: PersonaSaveSubmission | null
   configRevisionBefore: string
-  /** 提交时的配置读取轮次：等待期间重新读取过列表时，回执里的当前人格快照可能已过期。 */
-  configSeqAtSubmit: number
+  /** 提交时的模块级配置读取代号：页面重建后局部计数会复位，不能拿旧编号与新页面的首次读取相等当作「未重读」。 */
+  configReadAtSubmit: number
   /** 本次是否「保存并启用」：确认提示要根据最终真实的当前聊天人格给出。 */
   activate: boolean
   notice: string
@@ -107,7 +107,7 @@ export const sharedPersonaSaveOutcome: {
   persona: null,
   submitted: null,
   configRevisionBefore: '',
-  configSeqAtSubmit: 0,
+  configReadAtSubmit: 0,
   activate: false,
   notice: '',
 }
@@ -153,6 +153,60 @@ export function personaTargetSuperseded(
 ): boolean {
   if (!id || !seq) return false
   return (map.get(id) ?? 0) > seq
+}
+
+/**
+ * 模块级配置读取代号：每次真正应用一份配置列表（首次读取、刷新、创建/保存结果）就递增。
+ * 组件卸载重建后局部计数从 0 重来，只有这个全局序号能确认「保存之后页面是否重新读过列表」。
+ */
+export const sharedPersonaConfigReads: { seq: number } = { seq: 0 }
+export function notePersonaConfigRead(read: { seq: number } = sharedPersonaConfigReads): number {
+  read.seq += 1
+  return read.seq
+}
+export function personaConfigReadSeq(read: { seq: number } = sharedPersonaConfigReads): number {
+  return read.seq
+}
+
+/** 保存回执到达时，页面是否已经读到/正在读取比回执更晚的列表，不能再用回执快照覆盖。 */
+export function personaSaveKeptLatestList(input: {
+  skipConfig?: boolean
+  reading?: boolean
+  readAtSubmit: number
+  readNow: number
+}): boolean {
+  return !!input.skipConfig || !!input.reading || input.readAtSubmit !== input.readNow
+}
+
+/** 保存回执应用到表单时的字段值（model 用空串表示跟随默认模型）。 */
+export interface PersonaFormFields {
+  name: string
+  model: string
+  prompt: string
+}
+
+/**
+ * 按字段应用保存回执：
+ * - 表单字段仍等于本次提交值（用户没有在保存后重新改过它）时跟随服务端；
+ *   preferLatest 表示页面已读到更新的列表，名称/模型必须采用最新列表里的值，
+ *   旧回执不能把另一窗口恢复的名称/模型写回表单（否则用户只补写正文就会覆盖它们）；
+ * - 表单字段与提交值不同，说明用户在保存后又有新输入/补写，保留用户输入。
+ * 正文一律采用本次已写入的保存结果作为未补写字段的基线。
+ */
+export function mergePersonaSavedFields(
+  current: PersonaFormFields,
+  submitted: PersonaSaveSubmission,
+  saved: PersonaFormFields,
+  latest: PersonaFormFields,
+  preferLatest: boolean,
+): PersonaFormFields {
+  const server = preferLatest ? latest : saved
+  const submittedModel = submitted.model ?? null
+  return {
+    name: current.name.trim() === submitted.name ? server.name : current.name,
+    model: (current.model || null) === submittedModel ? server.model : current.model,
+    prompt: current.prompt === submitted.prompt ? saved.prompt : current.prompt,
+  }
 }
 
 /** 开始一次人格变更操作（保存/启用/删除），领取递增序号。 */

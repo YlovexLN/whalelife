@@ -339,15 +339,19 @@ function syncMarketReview(view: MarketPermissionView | null) {
 }
 
 async function refreshMarketplaceView() {
-  const seq = startMarketResponse(marketOrder)
-  const epoch = marketWriteEpoch(marketOrder)
   try {
-    const view = await api<MarketPermissionView>('/api/marketplace')
-    // 读取期间已有保存/决定写入成功：这次读取可能早于写入，不能拿旧值覆盖刚写入的授权。
-    if (marketWriteEpoch(marketOrder) !== epoch) return
-    // 更早发起、更晚返回的旧视图（例如撤销前发出的顶栏刷新）不得覆盖已应用的新授权。
-    if (!acceptMarketResponse(seq, marketOrder)) return
-    applyMarketView(view)
+    for (;;) {
+      const seq = startMarketResponse(marketOrder)
+      const epoch = marketWriteEpoch(marketOrder)
+      const view = await api<MarketPermissionView>('/api/marketplace')
+      // 读取发出后本次保存/决定已成功写入：这份读取可能在写入前完成，也可能已读到写入后的新授权，
+      // 不能只凭发起顺序丢弃或直接采用；在写入之后重新读取一次再应用，两种顺序都得到服务端最新值。
+      if (marketWriteEpoch(marketOrder) !== epoch) continue
+      // 更早发起、更晚返回的旧视图（例如撤销前发出的顶栏刷新）不得覆盖已应用的新授权。
+      if (!acceptMarketResponse(seq, marketOrder)) return
+      applyMarketView(view)
+      return
+    }
   } catch {
     // 保留上层错误提示，刷新失败不覆盖。
   }
@@ -355,15 +359,19 @@ async function refreshMarketplaceView() {
 
 async function loadMarketplace() {
   if (marketLoading.value) return
-  const seq = startMarketResponse(marketOrder)
-  const epoch = marketWriteEpoch(marketOrder)
   marketLoading.value = true
   marketError.value = ''
   try {
-    const view = await api<MarketPermissionView>('/api/marketplace')
-    if (marketWriteEpoch(marketOrder) !== epoch) return
-    if (!acceptMarketResponse(seq, marketOrder)) return
-    applyMarketView(view)
+    for (;;) {
+      const seq = startMarketResponse(marketOrder)
+      const epoch = marketWriteEpoch(marketOrder)
+      const view = await api<MarketPermissionView>('/api/marketplace')
+      // 同上：跨过成功写入的读取在写入之后重读，避免把写入前的旧授权或写入后的最新授权一律丢掉。
+      if (marketWriteEpoch(marketOrder) !== epoch) continue
+      if (!acceptMarketResponse(seq, marketOrder)) return
+      applyMarketView(view)
+      return
+    }
   } catch (caught: any) {
     marketError.value = String(caught?.message ?? '无法读取 AI 商店权限')
   } finally {
