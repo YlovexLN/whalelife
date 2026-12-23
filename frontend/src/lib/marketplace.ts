@@ -22,6 +22,8 @@ export interface MarketPermissionPlugin {
   id: string
   name: string
   version: string
+  /** 申请方当前程序的指纹：版本号相同但文件已变时据此识别，旧草稿不能沿用到更换后的程序。 */
+  identity?: string
   install: boolean
   update: boolean
 }
@@ -99,6 +101,8 @@ export function marketDecisionNotice(
 export interface MarketGrantDraft {
   /** 草稿对应的申请插件版本：版本变化时旧选择不能沿用到新版本授权。 */
   version: string
+  /** 草稿对应的申请方程序指纹：同版本更换文件后，旧选择也不能沿用到新程序。 */
+  identity: string
   install: boolean
   update: boolean
   dirty: { install: boolean; update: boolean }
@@ -115,9 +119,11 @@ function grantPair(plugin: MarketPermissionPlugin) {
 function emptyDraft(
   server: { install: boolean; update: boolean },
   version = '',
+  identity = '',
 ): MarketGrantDraft {
   return {
     version,
+    identity,
     ...server,
     dirty: { install: false, update: false },
     base: { ...server },
@@ -140,19 +146,22 @@ export function mergeMarketGrants(
   for (const plugin of view?.plugins ?? []) {
     const server = grantPair(plugin)
     const before = previous[plugin.id]
-    // 申请插件版本发生变化（升级/替换）：上一版本未保存的选择不能被当成新版本的授权，直接以服务端值重置。
-    if (!before || before.version !== plugin.version) {
-      drafts[plugin.id] = emptyDraft(server, plugin.version)
+    const identity = identityOf(plugin)
+    // 申请插件版本或程序指纹发生变化（升级/替换/同版本换文件）：旧程序未保存的选择不能沿用到新程序，直接以服务端值重置。
+    if (!before || before.version !== plugin.version || before.identity !== identity) {
+      drafts[plugin.id] = emptyDraft(server, plugin.version, identity)
       continue
     }
-    const next = emptyDraft(server, plugin.version)
+    const next = emptyDraft(server, plugin.version, identity)
     for (const key of ['install', 'update'] as MarketGrantKey[]) {
       if (!before.dirty[key]) continue
       // 用户改过但未保存的字段：保留输入与编辑时的服务端基线；别处改过则持续标出冲突。
       next[key] = before[key]
       next.dirty[key] = true
       next.base[key] = before.base[key]
-      next.conflict[key] = server[key] !== before.base[key]
+      // 冲突一旦观察到就保留：服务端后来回到编辑前的值也不能自动替用户确认（刷新不等于重新授权），
+      // 只有用户重新选择该字段、保存成功或版本/程序变化才解除。
+      next.conflict[key] = before.conflict[key] || server[key] !== before.base[key]
     }
     drafts[plugin.id] = next
   }
@@ -167,7 +176,12 @@ export function applyMarketGrant(
 ): Record<string, MarketGrantDraft> {
   const plugin = view?.plugins.find((item) => item.id === pluginId)
   if (!plugin) return previous
-  return { ...previous, [pluginId]: emptyDraft(grantPair(plugin), plugin.version) }
+  return { ...previous, [pluginId]: emptyDraft(grantPair(plugin), plugin.version, identityOf(plugin)) }
+}
+
+/** 申请方程序指纹；旧后端没有该字段时返回空串（不参与同版本更换的判定）。 */
+function identityOf(plugin: { identity?: string }): string {
+  return typeof plugin.identity === 'string' ? plugin.identity : ''
 }
 
 /**
@@ -186,6 +200,7 @@ export function acknowledgeMarketGrant(
   const savedPlugin = saved?.plugins?.find((item) => item.id === pluginId)
   if (!draft || !savedPlugin) return previous
   if (draft.version && savedPlugin.version && draft.version !== savedPlugin.version) return previous
+  if (draft.identity && identityOf(savedPlugin) && draft.identity !== identityOf(savedPlugin)) return previous
   const latestPlugin = latest?.plugins?.find((item) => item.id === pluginId)
   if (!latestPlugin) return previous
   const savedPair = grantPair(savedPlugin)
@@ -243,6 +258,18 @@ export function marketServerGrant(
 export interface MarketResponseOrder {
   started: number
   applied: number
+  /** 写入（保存/决定）成功次数：读取若跨过一次成功写入，结果可能早于写入，不能直接采用。 */
+  writeEpoch?: number
+}
+
+/** 一次保存/决定已写入：之后到达的旧读取必须以新的读取核对，不能拿旧值覆盖已写入的授权。 */
+export function noteMarketWrite(order: MarketResponseOrder): void {
+  order.writeEpoch = (order.writeEpoch ?? 0) + 1
+}
+
+/** 读取开始时记录写入轮次，响应回来时与当前比对。 */
+export function marketWriteEpoch(order: MarketResponseOrder): number {
+  return order.writeEpoch ?? 0
 }
 
 /** 发起一次会带回授权视图的请求（读取、保存、决定），领取递增序号。 */

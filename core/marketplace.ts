@@ -140,8 +140,13 @@ export class Marketplace {
     const plugins = await Promise.all([...this.runtime.records.values()]
       .filter(r => !r.manifest.builtin && r.status === "active" && !r.controller.signal.aborted)
       .map(async r => {
-        const grant = await this.permissions(data, r).catch(() => undefined);
-        return { id: r.id, name: r.manifest.name, version: r.manifest.version,
+        // 程序指纹随视图下发：控制台据此识别「同版本但文件已被更换」，旧草稿不能沿用到新程序。
+        let identity = "";
+        try { identity = await this.identity(r); } catch { identity = ""; }
+        const grant = identity
+          ? data.grants.find(g => g.plugin === r.id && g.version === r.manifest.version && g.identity === identity)
+          : undefined;
+        return { id: r.id, name: r.manifest.name, version: r.manifest.version, identity,
           install: !!grant?.install, update: !!grant?.update };
       }));
     plugins.sort((a, b) => Number(this.recent.has(b.id)) - Number(this.recent.has(a.id)));

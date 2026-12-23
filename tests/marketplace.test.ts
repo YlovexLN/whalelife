@@ -90,9 +90,13 @@ async function setup(t: TestContext) {
 test("default host approval binds a single decision to one plan, even for a full persona", async t => {
   const f = await setup(t);
   f.publish([f.plugin("notes"), f.plugin("declined")]);
-  assert.deepEqual((await f.view()).plugins, [
-    { id: "probe", name: "合成申请方", version: "1.0.0", install: false, update: false },
-  ]);
+  const firstView = (await f.view()).plugins;
+  assert.deepEqual(firstView.map((p: any) => ({
+    id: p.id, name: p.name, version: p.version, install: p.install, update: p.update,
+  })), [{ id: "probe", name: "合成申请方", version: "1.0.0", install: false, update: false }]);
+  assert.equal(typeof firstView[0].identity, "string");
+  assert.ok(firstView[0].identity.length > 0);
+
   assert.equal(f.downloads.length, 0);
   const first = await f.api().list({ query: "notes" });
   assert.equal(first.items[0].action, "install");

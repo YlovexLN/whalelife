@@ -93,6 +93,10 @@ export const sharedPersonaSaveOutcome: {
   persona: any
   submitted: PersonaSaveSubmission | null
   configRevisionBefore: string
+  /** 提交时的配置读取轮次：等待期间重新读取过列表时，回执里的当前人格快照可能已过期。 */
+  configSeqAtSubmit: number
+  /** 本次是否「保存并启用」：确认提示要根据最终真实的当前聊天人格给出。 */
+  activate: boolean
   notice: string
 } = {
   version: 0,
@@ -103,6 +107,8 @@ export const sharedPersonaSaveOutcome: {
   persona: null,
   submitted: null,
   configRevisionBefore: '',
+  configSeqAtSubmit: 0,
+  activate: false,
   notice: '',
 }
 

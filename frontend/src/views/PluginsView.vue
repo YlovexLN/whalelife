@@ -21,6 +21,8 @@ import {
   acceptMarketResponse,
   acknowledgeMarketGrant,
   applyMarketGrant,
+  marketWriteEpoch,
+  noteMarketWrite,
   marketActionLabels,
   marketConflictLabels,
   marketDecisionNotice,
@@ -338,8 +340,11 @@ function syncMarketReview(view: MarketPermissionView | null) {
 
 async function refreshMarketplaceView() {
   const seq = startMarketResponse(marketOrder)
+  const epoch = marketWriteEpoch(marketOrder)
   try {
     const view = await api<MarketPermissionView>('/api/marketplace')
+    // 读取期间已有保存/决定写入成功：这次读取可能早于写入，不能拿旧值覆盖刚写入的授权。
+    if (marketWriteEpoch(marketOrder) !== epoch) return
     // 更早发起、更晚返回的旧视图（例如撤销前发出的顶栏刷新）不得覆盖已应用的新授权。
     if (!acceptMarketResponse(seq, marketOrder)) return
     applyMarketView(view)
@@ -351,10 +356,12 @@ async function refreshMarketplaceView() {
 async function loadMarketplace() {
   if (marketLoading.value) return
   const seq = startMarketResponse(marketOrder)
+  const epoch = marketWriteEpoch(marketOrder)
   marketLoading.value = true
   marketError.value = ''
   try {
     const view = await api<MarketPermissionView>('/api/marketplace')
+    if (marketWriteEpoch(marketOrder) !== epoch) return
     if (!acceptMarketResponse(seq, marketOrder)) return
     applyMarketView(view)
   } catch (caught: any) {
@@ -373,6 +380,7 @@ function marketDraftFor(pluginId: string): MarketGrantDraft {
   return (
     marketDrafts.value[pluginId] ?? {
       version: '',
+      identity: '',
       install: false,
       update: false,
       dirty: { install: false, update: false },
@@ -388,6 +396,29 @@ function setMarketDraft(pluginId: string, key: MarketGrantKey, value: string) {
     // 重新选择按当前服务端授权核对冲突基线，避免刷新后同一冲突反复出现或旧冲突残留。
     [pluginId]: markMarketGrant(marketDraftFor(pluginId), key, value, marketServerGrant(marketView.value, pluginId)),
   }
+}
+
+/** 保存成功但回执被更晚的视图超过时，重新读取当前授权并确认这次提交的字段。 */
+async function reconcileAfterSave(
+  pluginId: string,
+  receipt: MarketPermissionView,
+  submitted: { install: boolean; update: boolean },
+) {
+  const seq = startMarketResponse(marketOrder)
+  let latest: MarketPermissionView | null = null
+  try {
+    latest = await api<MarketPermissionView>('/api/marketplace')
+  } catch {
+    // 重读失败：至少按回执确认已保存字段，不覆盖最新的用户选择。
+    marketDrafts.value = acknowledgeMarketGrant(marketDrafts.value, marketView.value, receipt, pluginId, submitted)
+    return
+  }
+  if (!acceptMarketResponse(seq, marketOrder)) {
+    marketDrafts.value = acknowledgeMarketGrant(marketDrafts.value, marketView.value, receipt, pluginId, submitted)
+    return
+  }
+  applyMarketView(latest)
+  marketDrafts.value = acknowledgeMarketGrant(marketDrafts.value, latest, receipt, pluginId, submitted)
 }
 
 async function saveMarketPermission(pluginId: string) {
@@ -413,16 +444,12 @@ async function saveMarketPermission(pluginId: string) {
       update: draft.update,
       revision: view.revision,
     })
+    // 写入成功：此后到达的旧读取不能覆盖本次写入的授权。
+    noteMarketWrite(marketOrder)
     if (!acceptMarketResponse(seq, marketOrder)) {
-      // 保存已经写入，只是有更晚发起的读取/操作先被应用：不能再用旧回执重填整行
-      // （否则会把别处已撤销的授权带回来，或清掉仍有效的冲突），只按字段确认已保存的提交。
-      marketDrafts.value = acknowledgeMarketGrant(
-        marketDrafts.value,
-        marketView.value,
-        next,
-        pluginId,
-        submitted,
-      )
+      // 保存已经写入，只是有更晚发起的读取/操作先被应用：旧回执的授权可能早于最近的读取，
+      // 也可能晚于它（读取先读到了写入前的值）。重新读取一次，用服务端当前状态确认这次提交。
+      await reconcileAfterSave(pluginId, next, submitted)
       marketNotice.value = '已保存「' + (plugin.name || pluginId) + '」的 AI 商店权限。'
       return
     }
@@ -453,6 +480,7 @@ async function decideMarketRequest(requestId: string, approve: boolean) {
     // 按本次申请 ID 的实际状态与消息提示，失败/完成不能继续显示「正在执行」。
     // 即使视图本身已被更晚发起的读取覆盖，这次决定的实际结果仍需显示，不能因为跳过视图而丢掉失败提示。
     const decided = next.requests?.find((item) => item.requestId === requestId)
+    noteMarketWrite(marketOrder)
     if (acceptMarketResponse(seq, marketOrder)) {
       // 决定回执带回了最新授权：未编辑字段跟随服务端（撤销的权限不会被旧草稿重新提交），改过未保存的字段保留并核对冲突。
       applyMarketView(next)

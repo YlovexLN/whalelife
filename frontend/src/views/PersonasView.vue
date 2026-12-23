@@ -442,6 +442,40 @@ function reconcileSavedBaseline() {
   }
 }
 
+/** 保存/启用成功后按「当前真正的聊天人格」给出提示：别处已切换时不能还说已启用本次提交的人格。 */
+function setSaveNotice(savedName: string) {
+  const activeId = String(config.value?.activePersona ?? '')
+  const confirmed = personas.value.find((item: any) => item.id === activeId)
+  const confirmedName = String(confirmed?.name ?? '')
+  if (saveOutcome.activate && activeId && activeId === saveOutcome.id && confirmedName) {
+    setNotice('已保存并启用「' + (confirmedName || savedName) + '」，继续使用当前会话。')
+    return
+  }
+  if (confirmedName) setNotice('人格已保存，当前聊天人格为「' + confirmedName + '」')
+  else setNotice(saveOutcome.notice || '人格已保存。')
+}
+
+let saveConfirmSeq = 0
+
+/** 等待期间读到的配置与回执版本不一致：重读一次，确认真正的当前人格与提示。 */
+async function confirmSaveOutcome() {
+  const version = saveOutcome.version
+  const seq = ++saveConfirmSeq
+  const before = configRequestSeq
+  let latest: any
+  try {
+    latest = await api<any>('/api/model-config')
+  } catch {
+    return
+  }
+  if (seq !== saveConfirmSeq || saveOutcome.version !== version || configRequestSeq !== before) return
+  // 这期间已有更晚的人格变更先被应用：本次确认已过时，交给那次结果。
+  if (!applyPersonaMutation(saveOutcome.seq)) return
+  applyConfigSnapshot(latest)
+  setSaveNotice(String(saveOutcome.persona?.name ?? saveOutcome.submitted?.name ?? ''))
+  emit('refresh')
+}
+
 function applySaveOutcome(skipConfig = false) {
   if (saveOutcome.version === saveOutcome.applied) return
   saveOutcome.applied = saveOutcome.version
@@ -465,11 +499,6 @@ function applySaveOutcome(skipConfig = false) {
   notePersonaTargetApplied(id, saveOutcome.seq)
   const submitted = saveOutcome.submitted
   const saved = saveOutcome.persona
-  if (!skipConfig) {
-    if (saveOutcome.config) applyConfigSnapshot(saveOutcome.config)
-    else void loadConfig()
-  }
-  if (saveOutcome.notice) setNotice(saveOutcome.notice)
   const nextConfigRevision = String(saveOutcome.config?.revision ?? '')
   const freshRevision = String(config.value?.revision ?? '')
   const savedRevision = saved ? String(saved.revision ?? '') : ''
@@ -478,13 +507,30 @@ function applySaveOutcome(skipConfig = false) {
     ? (typeof saved.model === 'string' ? saved.model : '')
     : (submitted?.model ?? '')
   const savedPrompt = saved ? String(saved.prompt ?? submitted?.prompt ?? '') : (submitted?.prompt ?? '')
-  // 挂载时已读到更新的列表：仅当该人格在最新列表中未被别处改动时，才把表单基线推进到最新配置版本。
-  const freshMeta = skipConfig ? personas.value.find((item: any) => item.id === id) : null
+  // 保存等待期间（含切页重建后）重新读取过配置：回执里的列表与当前聊天人格已被那次读取取代，
+  // 不能拿旧回执的快照盖掉较新的读取（否则会把别处已切换的人格标回来）。
+  const keptList = skipConfig || saveOutcome.configSeqAtSubmit !== configRequestSeq
+  if (!keptList) {
+    if (saveOutcome.config) applyConfigSnapshot(saveOutcome.config)
+    else void loadConfig()
+  } else if (!config.value) {
+    void loadConfig()
+  }
+  if (keptList) {
+    // 读到的配置版本与回执不同：可能读取发生在写入之前，也可能之后别处又改过；后台重读一次再定论。
+    if (saveOutcome.config && String(config.value?.revision ?? '') !== nextConfigRevision) void confirmSaveOutcome()
+    else setSaveNotice(savedName)
+  } else if (saveOutcome.notice) {
+    setNotice(saveOutcome.notice)
+  }
+  // 最新列表里读到的人格：仅当它未被别处改动时，才把表单基线推进到最新配置版本。
+  const freshMeta = keptList ? personas.value.find((item: any) => item.id === id) : null
   const freshUnchanged =
     !!freshMeta &&
     String(freshMeta.name ?? '') === savedName &&
     (typeof freshMeta.model === 'string' ? freshMeta.model : '') === savedModel
-  const formConfigRevision = skipConfig && freshUnchanged ? freshRevision || nextConfigRevision : nextConfigRevision
+  // 读取过较新列表时不能把旧回执的配置版本套给表单：未改动就用最新版本，已改动则保留原值。
+  const formConfigRevision = keptList ? (freshUnchanged ? freshRevision || nextConfigRevision : '') : nextConfigRevision
   if (submitted) {
     const draft = personaDrafts.get(id)
     const draftIsNewer =
@@ -498,7 +544,9 @@ function applySaveOutcome(skipConfig = false) {
       draft.originalModel = savedModel
       draft.originalPrompt = savedPrompt
       if (savedRevision) draft.promptRevision = savedRevision
-      if (nextConfigRevision) draft.configRevision = nextConfigRevision
+      if (keptList) {
+        if (freshUnchanged && freshRevision) draft.configRevision = freshRevision
+      } else if (nextConfigRevision) draft.configRevision = nextConfigRevision
       refreshDraftIds()
     } else if (draft) {
       discardDraft(id)
@@ -550,6 +598,8 @@ async function saveSelected(activate: boolean) {
   error.value = ''
   setNotice('')
   const configRevisionBefore = configRevision.value
+  // 记下提交时的配置读取轮次：等待期间若重新读过列表，回执里的当前人格快照不能直接拿来用。
+  const configSeqAtSubmit = configRequestSeq
   // 记下这次真正提交的内容：回执到达时用它判断表单/草稿是否又被补写。
   const submitted = {
     name: trimmedName,
@@ -639,6 +689,8 @@ async function saveSelected(activate: boolean) {
     saveOutcome.persona = result?.persona ?? null
     saveOutcome.submitted = submitted
     saveOutcome.configRevisionBefore = configRevisionBefore
+    saveOutcome.configSeqAtSubmit = configSeqAtSubmit
+    saveOutcome.activate = activate
     saveOutcome.notice = notice
     saveOutcome.version += 1
   } catch (caught: any) {

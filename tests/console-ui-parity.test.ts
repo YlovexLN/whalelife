@@ -586,6 +586,7 @@ test("AI 商店权限：重读时未编辑字段跟随最新授权，改过的�
   let drafts = market.mergeMarketGrants({}, view(true, false));
   assert.deepEqual(drafts.p, {
     version: "1",
+    identity: "",
     install: true,
     update: false,
     dirty: { install: false, update: false },
@@ -643,6 +644,7 @@ test("AI 商店权限：过期的保存回执只确认已保存字段，不回�
   drafts = market.acknowledgeMarketGrant(drafts, latest, saved, "p", submitted);
   assert.deepEqual(drafts.p, {
     version: "1",
+    identity: "",
     install: false,
     update: false,
     dirty: { install: false, update: false },
@@ -751,6 +753,49 @@ test("商店权限：申请插件版本变化时重置旧版本未保存的选�
   const same = market.mergeMarketGrants({ p: only }, view("2.0.0", false, false));
   assert.equal(same.p.install, false);
   assert.equal(same.p.update, true);
+});
+
+test("商店权限：冲突一旦观察到就保留，申请方同版本换文件也重置旧草稿", async () => {
+  const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
+  const view = (install: boolean, update: boolean, identity = "fp-1") => ({
+    revision: "r",
+    plugins: [{ id: "p", name: "P", version: "1.0.0", identity, install, update }],
+    requests: [],
+  });
+  // B 把安装改成允许（未保存）。A 先开启安装 → 冲突；A 又撤销 → 服务端回到 B 编辑前的值。
+  let drafts = market.mergeMarketGrants({}, view(false, false));
+  drafts = { p: market.markMarketGrant(drafts.p, "install", "allow") };
+  const enabled = market.mergeMarketGrants(drafts, view(true, false));
+  assert.deepEqual(market.marketConflictLabels(enabled.p), ["自主安装"]);
+  const reverted = market.mergeMarketGrants(enabled, view(false, false));
+  // 刷新不能代替用户重新授权：冲突仍保留，保存继续被阻止。
+  assert.equal(reverted.p.install, true);
+  assert.deepEqual(market.marketConflictLabels(reverted.p), ["自主安装"]);
+  // 用户重新选择后才解除冲突。
+  const reselected = market.markMarketGrant(reverted.p, "install", "confirm", market.marketServerGrant(view(false, false), "p"));
+  assert.deepEqual(market.marketConflictLabels(reselected), []);
+  // 申请方同版本更换程序（identity 变化）：旧版本的选择不带给更换后的程序。
+  let open = market.mergeMarketGrants({}, view(false, true));
+  open = { p: market.markMarketGrant(open.p, "install", "allow") };
+  const replaced = market.mergeMarketGrants(open, view(false, false, "fp-2"));
+  assert.equal(replaced.p.identity, "fp-2");
+  assert.equal(replaced.p.install, false);
+  assert.equal(replaced.p.update, false);
+  assert.deepEqual(market.marketConflictLabels(replaced.p), []);
+});
+
+test("商店权限：写入成功后跨过的读取不能覆盖已写入的授权", async () => {
+  const market = await import(new URL("../frontend/src/lib/marketplace.ts", import.meta.url).href);
+  const order: any = { started: 0, applied: 0 };
+  const readStarted = market.marketWriteEpoch(order);
+  const save = market.startMarketResponse(order);
+  market.noteMarketWrite(order);
+  assert.equal(market.acceptMarketResponse(save, order), true);
+  // 保存之前发起的读取，在保存成功之后才返回：必须丢弃。
+  assert.notEqual(market.marketWriteEpoch(order), readStarted);
+  const after = market.marketWriteEpoch(order);
+  assert.equal(market.acceptMarketResponse(save + 1, order), true);
+  assert.equal(market.marketWriteEpoch(order), after);
 });
 
 test("人格旧回执被跳过时仍推进该人格的保存基线，但同一目标更新的结果不被覆盖", async () => {
