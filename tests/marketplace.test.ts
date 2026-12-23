@@ -83,7 +83,7 @@ async function setup(t: TestContext) {
     }
     assert.fail("expected the authorized operation to complete");
   }
-  return { root, probe, api, set, post, view, decide, finish, ...catalog,
+  return { root, probe, api, set, post, view, decide, finish, origin: origin!, ...catalog,
     get app() { return app; }, async restart() { await app.close(); await start(); } };
 }
 
@@ -173,6 +173,16 @@ test("unknown fields, arbitrary sources, stale tabs, changed plugin code and rev
   await f.decide(pending.requestId, true);
   assert.equal((await f.api().status(pending.requestId)).status, "failed");
   assert.deepEqual(await readdir(join(f.root, "plugins")), ["probe"]);
+});
+
+test("new console entry referer is accepted for store writes, other paths remain forbidden", async t => {
+  const f = await setup(t);
+  f.publish([f.plugin("notes")]);
+  const revision = (await f.view()).revision;
+  const body = { revision, install: true, update: false, plugin: "probe", version: "1.0.0" };
+  await f.post("/settings", body, 200, f.origin + "/new");
+  const next = (await f.view()).revision;
+  await f.post("/settings", { ...body, revision: next }, 403, f.origin + "/new/other");
 });
 
 test("updating with a new dependency requires both permissions, and a stopped dependency always needs confirmation", async t => {

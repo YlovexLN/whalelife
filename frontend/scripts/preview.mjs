@@ -274,8 +274,8 @@ const server = createServer(async (request, response) => {
     response.end("{}")
     return
   }
-  const relative = url.pathname.replace(/^\/ui\/?/, "") || "index.html"
-  const file = join(dist, relative === "" ? "index.html" : relative)
+  const relative = url.pathname.replace(/^\/ui\/?/, "") || "console.html"
+  const file = join(dist, relative === "" ? "console.html" : relative)
   try {
     const data = await readFile(file)
     response.writeHead(200, {

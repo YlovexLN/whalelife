@@ -392,6 +392,22 @@ nav a.active:before {
   align-items: center;
   gap: 18px;
 }
+.version-switch {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: #707585;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.version-switch:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 .breadcrumb {
   font-size: 12px;
   color: #9a9eaa;

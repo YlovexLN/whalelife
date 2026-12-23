@@ -145,6 +145,11 @@ function pageHref(path: string) {
     </template>
 
     <div class="mt-auto flex flex-col gap-3 border-t border-border pt-4">
+      <a
+        id="switch-legacy-console-sidebar"
+        href="/"
+        class="flex items-center gap-2 rounded-lg px-2 py-2 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+      >返回旧版控制台</a>
       <ThemeToggle />
       <div class="flex items-center gap-2.5 px-1 text-[11px] leading-none text-muted-foreground">
         <span class="size-1.5 shrink-0 rounded-full bg-success" />

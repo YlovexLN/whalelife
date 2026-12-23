@@ -286,7 +286,7 @@ async function loadConfig() {
       // 保存回执在列表读取期间到达时先等待：读取结束后再用最新列表应用，避免旧回执/旧列表抢跑表单。
       if (waitingSaveOutcome && waitingSaveOutcome === saveOutcome.version) {
         waitingSaveOutcome = 0
-        applySaveOutcome()
+        void applySaveOutcome()
       }
     }
   }
@@ -412,13 +412,17 @@ function reconcileSavedBaseline() {
   const submitted = saveOutcome.submitted
   const saved = saveOutcome.persona
   if (!id || !submitted) return
+  const savedName = saved ? String(saved.name ?? submitted.name) : submitted.name
+  const savedModel = saved
+    ? (typeof saved.model === 'string' ? saved.model : '')
+    : (submitted.model ?? '')
   const savedPrompt = saved ? String(saved.prompt ?? submitted.prompt) : submitted.prompt
   const savedRevision = saved ? String(saved.revision ?? '') : ''
-  // 旧回执的名称/模型可能已过期：只推进正文基线，名称/模型基线以当前列表最新值为准，
+  // 旧回执的名称/模型可能已过期：名称/模型基线以当前列表最新值为准，
   // 避免下一次只补写正文时把旧回执的名称/模型写回磁盘。
   const meta = personas.value.find((item: any) => item.id === id)
-  const currentName = meta ? String(meta.name ?? '') : ''
-  const currentModel = meta && typeof meta.model === 'string' ? meta.model : ''
+  const currentName = meta ? String(meta.name ?? '') : savedName
+  const currentModel = meta && typeof meta.model === 'string' ? meta.model : savedModel
   const draft = personaDrafts.get(id)
   const draftIsNewer =
     !!draft &&
@@ -426,6 +430,17 @@ function reconcileSavedBaseline() {
       (draft.model || null) !== submitted.model ||
       draft.prompt !== submitted.prompt)
   if (draftIsNewer) {
+    // 草稿同样按字段合并：未再编辑的名称/模型跟随最新列表，保留真正补写的正文。
+    const mergedDraft = mergePersonaSavedFields(
+      { name: draft.name, model: draft.model, prompt: draft.prompt },
+      submitted,
+      { name: savedName, model: savedModel, prompt: savedPrompt },
+      { name: currentName, model: currentModel, prompt: savedPrompt },
+      !!meta,
+    )
+    draft.name = mergedDraft.name
+    draft.model = mergedDraft.model
+    draft.prompt = mergedDraft.prompt
     draft.originalPrompt = savedPrompt
     if (savedRevision) draft.promptRevision = savedRevision
     if (meta) {
@@ -440,14 +455,21 @@ function reconcileSavedBaseline() {
   }
   if (selectedId.value !== id || loadedPersonaId.value !== id) return
   if (meta) {
-    if (editName.value.trim() === submitted.name) editName.value = currentName
-    if ((editModel.value || null) === submitted.model) editModel.value = currentModel
+    const merged = mergePersonaSavedFields(
+      { name: editName.value, model: editModel.value, prompt: prompt.value },
+      submitted,
+      { name: savedName, model: savedModel, prompt: savedPrompt },
+      { name: currentName, model: currentModel, prompt: savedPrompt },
+      true,
+    )
+    editName.value = merged.name
+    editModel.value = merged.model
+    prompt.value = merged.prompt
     originalName.value = currentName
     originalModel.value = currentModel
   }
   originalPrompt.value = savedPrompt
   if (savedRevision) promptRevision.value = savedRevision
-  if (prompt.value === submitted.prompt) prompt.value = savedPrompt
   // configRevision 保持原值，不能把旧回执的字段配上较新的配置版本。
   if (formIsDirty()) syncLoadedDraft()
 }
@@ -465,30 +487,9 @@ function setSaveNotice(savedName: string) {
   else setNotice(saveOutcome.notice || '人格已保存。')
 }
 
-let saveConfirmSeq = 0
-
-/** 等待期间读到的配置与回执版本不一致：重读一次，确认真正的当前人格与提示。 */
-async function confirmSaveOutcome() {
-  const version = saveOutcome.version
-  const seq = ++saveConfirmSeq
-  const before = configRequestSeq
-  let latest: any
-  try {
-    latest = await api<any>('/api/model-config')
-  } catch {
-    return
-  }
-  if (seq !== saveConfirmSeq || saveOutcome.version !== version || configRequestSeq !== before) return
-  // 这期间已有更晚的人格变更先被应用：本次确认已过时，交给那次结果。
-  if (!applyPersonaMutation(saveOutcome.seq)) return
-  applyConfigSnapshot(latest)
-  setSaveNotice(String(saveOutcome.persona?.name ?? saveOutcome.submitted?.name ?? ''))
-  emit('refresh')
-}
-
 let waitingSaveOutcome = 0
 
-function applySaveOutcome(skipConfig = false) {
+async function applySaveOutcome(skipConfig = false) {
   if (saveOutcome.version === saveOutcome.applied) return
   // 列表正在重新读取：等这次读取落地后再应用，避免把旧回执或旧列表写进表单/草稿。
   if (!skipConfig && loading.value) {
@@ -496,7 +497,8 @@ function applySaveOutcome(skipConfig = false) {
     return
   }
   waitingSaveOutcome = 0
-  saveOutcome.applied = saveOutcome.version
+  const version = saveOutcome.version
+  saveOutcome.applied = version
   // 已有更晚发起的操作结果先被应用（配置版本可能因内容回到原值而相同）：旧回执不得覆盖较新的列表与当前标记。
   if (!applyPersonaMutation(saveOutcome.seq)) {
     if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline()
@@ -514,11 +516,9 @@ function applySaveOutcome(skipConfig = false) {
     return
   }
   const id = saveOutcome.id
-  notePersonaTargetApplied(id, saveOutcome.seq)
   const submitted = saveOutcome.submitted
   const saved = saveOutcome.persona
   const nextConfigRevision = String(saveOutcome.config?.revision ?? '')
-  const freshRevision = String(config.value?.revision ?? '')
   const savedRevision = saved ? String(saved.revision ?? '') : ''
   const savedName = saved ? String(saved.name ?? submitted?.name ?? '') : (submitted?.name ?? '')
   const savedModel = saved
@@ -539,10 +539,29 @@ function applySaveOutcome(skipConfig = false) {
   } else if (!config.value) {
     void loadConfig()
   }
+  // 重读过的列表版本与回执不同：它可能只是写入之前的读取（Save 请求等待期间切页读到旧列表），
+  // 也可能是写入后别处又改过；不能拿这份版本不明的列表直接覆盖刚保存的表单/草稿，先重读一次再应用。
+  if (keptList && saveOutcome.config && String(config.value?.revision ?? '') !== nextConfigRevision) {
+    let latest: any = null
+    try {
+      latest = await api<any>('/api/model-config')
+    } catch {
+      latest = null
+    }
+    // 等待期间已有更晚的结果先应用，或这次结果已被新结果替代：丢弃本次迟到的应用。
+    if (saveOutcome.version !== version || saveOutcome.applied !== version) return
+    if (!applyPersonaMutation(saveOutcome.seq)) {
+      if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline()
+      return
+    }
+    if (latest) applyConfigSnapshot(latest)
+    else applyConfigSnapshot(saveOutcome.config)
+  }
+  notePersonaTargetApplied(id, saveOutcome.seq)
+  const freshRevision = String(config.value?.revision ?? '')
   if (keptList) {
-    // 读到的配置版本与回执不同：可能读取发生在写入之前，也可能之后别处又改过；后台重读一次再定论。
-    if (saveOutcome.config && String(config.value?.revision ?? '') !== nextConfigRevision) void confirmSaveOutcome()
-    else setSaveNotice(savedName)
+    // 列表已是最新（含重读确认）：按实际当前聊天人格给出提示，不再重复确认读取。
+    setSaveNotice(savedName)
   } else if (saveOutcome.notice) {
     setNotice(saveOutcome.notice)
   }
@@ -562,7 +581,18 @@ function applySaveOutcome(skipConfig = false) {
         (draft.model || null) !== submitted.model ||
         draft.prompt !== submitted.prompt)
     if (draftIsNewer) {
-      // 保存后又补写了：草稿以本次保存结果与最新列表为基线，下一次保存即可成功。
+      // 保存后又补写了：草稿按字段与最新列表合并（未再编辑的名称/模型跟随服务端，保留补写正文），
+      // 不能把提交时的旧名称/模型留在草稿里，否则下一次保存会把它们写回磁盘。
+      const mergedDraft = mergePersonaSavedFields(
+        { name: draft.name, model: draft.model, prompt: draft.prompt },
+        submitted,
+        { name: savedName, model: savedModel, prompt: savedPrompt },
+        { name: targetName, model: targetModel, prompt: savedPrompt },
+        keptList,
+      )
+      draft.name = mergedDraft.name
+      draft.model = mergedDraft.model
+      draft.prompt = mergedDraft.prompt
       draft.originalName = targetName
       draft.originalModel = targetModel
       draft.originalPrompt = savedPrompt
@@ -607,7 +637,9 @@ function applySaveOutcome(skipConfig = false) {
 
 watch(
   () => saveOutcome.version,
-  () => applySaveOutcome(),
+  () => {
+    void applySaveOutcome()
+  },
 )
 
 async function saveSelected(activate: boolean) {
@@ -1476,7 +1508,7 @@ onMounted(async () => {
     applyDeleteOutcome(true)
   }
   // 保存结果可能在卸载期间到达：挂载时刚读取的列表比旧回执更新，只按内容更新草稿基线与提示，不覆盖当前标记。
-  if (saveOutcome.version !== saveOutcome.applied) applySaveOutcome(true)
+  if (saveOutcome.version !== saveOutcome.applied) await applySaveOutcome(true)
   // 重新读取到的配置已不同于上次保存结果（例如另一窗口之后又改过）：过时的保存提示不再显示。
   if (
     sharedNotice.text &&

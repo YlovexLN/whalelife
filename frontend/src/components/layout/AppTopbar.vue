@@ -48,6 +48,13 @@ const connectionText = computed(() => {
         <i :class="online ? 'bg-success' : 'bg-warning'" class="size-1.5 rounded-full" />
         {{ connectionText }}
       </span>
+      <a
+        id="switch-legacy-console"
+        href="/"
+        aria-label="切回旧版控制台"
+        title="切回旧版控制台"
+        class="inline-flex h-8 shrink-0 items-center rounded-lg border border-border px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+      >旧版控制台</a>
       <button
         type="button"
         data-hit="compact"

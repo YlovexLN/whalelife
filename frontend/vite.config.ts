@@ -26,6 +26,8 @@ export default defineConfig({
     cssCodeSplit: false,
     assetsInlineLimit: 4096,
     rollupOptions: {
+      // 新版控制台独立入口（/new），默认 / 仍是旧版 core/ui/index.html。
+      input: fileURLToPath(new URL('./console.html', import.meta.url)),
       output: {
         entryFileNames: "console.js",
         chunkFileNames: "[name].js",

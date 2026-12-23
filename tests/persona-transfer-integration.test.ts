@@ -83,9 +83,9 @@ async function fixture(t: TestContext, ids = ["adapter"]) {
   };
   const cookie = await login();
   // fetch() sets Sec-Fetch-Mode to cors. Only a top-level navigation obtains a tab.
-  const openTab = async () => {
+  const openTab = async (page = "/") => {
     const html = await new Promise<string>((done, reject) => {
-      get(origin + "/", { headers: { cookie, "sec-fetch-mode": "navigate", "sec-fetch-dest": "document",
+      get(origin + page, { headers: { cookie, "sec-fetch-mode": "navigate", "sec-fetch-dest": "document",
         accept: "text/html" } }, res => {
         let text = "";
         res.setEncoding("utf8");
@@ -248,4 +248,18 @@ test("child exceptions cannot echo a card or prompt, and an unsuccessful export 
   assert.ok(records.some((r: any) => r.action === "export" && r.result.includes("失败")));
   const audit = JSON.stringify([records, f.app.logger.lines]);
   for (const marker of [saved, "synthetic-card-text", file.data, ticket]) assert.equal(audit.includes(marker), false);
+});
+
+test("new console entry can open a tab and start a persona transfer, other paths stay rejected", async t => {
+  const f = await fixture(t);
+  const tab = await f.openTab("/new");
+  const list = await f.ok({ tab, action: "list" });
+  assert.ok(Array.isArray(list.plugins));
+  const { ticket } = await f.preview();
+  const confirm = { ...f.recipient, action: "confirm", direction: "export", ticket };
+  const allowed = await f.post(confirm, { referer: f.origin + "/new" });
+  assert.equal(allowed.status, 200, allowed.body.error);
+  const { ticket: rejectedTicket } = await f.preview();
+  await f.blocked({ ...f.recipient, action: "confirm", direction: "export", ticket: rejectedTicket },
+    { referer: f.origin + "/new/other" });
 });

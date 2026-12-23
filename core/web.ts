@@ -198,6 +198,16 @@ export async function startWeb(config: any, services: any, runtime: any) {
   const loginToken = (req: IncomingMessage) =>
     (req.headers.cookie ?? "").match(/(?:^|; )whale=([a-f0-9]+)/)?.[1] ?? "";
   const authorized = (req: IncomingMessage) => tokens.has(loginToken(req));
+  // 人格/商店的写接口只接受来自控制台页面的请求；新旧两个入口都在白名单内。
+  const isConsolePage = (referer: string | undefined, origin: string | undefined) => {
+    if (!origin || !referer) return false;
+    try {
+      const url = new URL(referer);
+      return url.origin === origin && (url.pathname === "/" || url.pathname === "/new" || url.pathname === "/new/");
+    } catch {
+      return false;
+    }
+  };
   const body = async (req: any, limit = 65536) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -268,7 +278,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
         res.end(await readFile(new URL("./ui/" + asset, import.meta.url)));
         return;
       }
-      if (req.method === "GET" && req.url === "/") {
+      if (req.method === "GET" && (pathname === "/" || pathname === "/new" || pathname === "/new/")) {
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
@@ -276,7 +286,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
           "Content-Security-Policy":
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://raw.githubusercontent.com/iinukami/whalelife/main/market/assets/community-icons/; connect-src 'self' https://raw.githubusercontent.com/iinukami/whalelife/main/market/catalog.json; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'",
         });
-        let html = await readFile(new URL("./ui/index.html", import.meta.url), "utf8");
+        // 默认 / 仍是旧版控制台；新版 Vue 控制台只从 /new 进入，可随时切回。
+        let html = await readFile(new URL(pathname === "/" ? "./ui/index.html" : "./ui/console.html", import.meta.url), "utf8");
         // HTTP on a LAN does not necessarily carry Fetch Metadata headers.
         const dest = req.headers["sec-fetch-dest"], mode = req.headers["sec-fetch-mode"];
         if (req.headers.accept?.includes("text/html") && ((dest === "document" && mode === "navigate") ||
@@ -315,7 +326,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
           (pathname === "/api/marketplace/settings" || pathname === "/api/marketplace/decide")) {
         const { origin, referer } = req.headers;
         const site = req.headers["sec-fetch-site"], dest = req.headers["sec-fetch-dest"];
-        if (!origin || referer !== origin + "/" || (site && site !== "same-origin") || (dest && dest !== "empty") ||
+        if (!origin || !isConsolePage(referer, origin) || (site && site !== "same-origin") || (dest && dest !== "empty") ||
             req.headers["content-type"]?.split(";")[0].trim() !== "application/json")
           return send(403, { error: "请从主干控制台处理商店申请。" });
         const { tab, ...input } = (await body(req, 4096)) ?? {};
@@ -331,7 +342,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
       if (pathname === "/api/persona/transfer" && req.method === "POST") {
         const { origin, referer } = req.headers;
         const site = req.headers["sec-fetch-site"], dest = req.headers["sec-fetch-dest"];
-        if (!origin || referer !== origin + "/" || (site && site !== "same-origin") || (dest && dest !== "empty") ||
+        if (!origin || !isConsolePage(referer, origin) || (site && site !== "same-origin") || (dest && dest !== "empty") ||
             req.headers["content-type"]?.split(";")[0] !== "application/json")
           return send(403, { error: "请从主干控制台发起人格操作" });
         const stop = new AbortController();

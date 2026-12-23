@@ -10,7 +10,7 @@ pnpm run typecheck   # vue-tsc --noEmit
 pnpm run build       # 产物写入 ../core/ui
 ```
 
-构建产物为 `core/ui/console.js`、`core/ui/style.css`、`core/ui/theme-init.js`、`core/ui/plugin-base.css`、`core/ui/plugin-theme.js` 与 `core/ui/index.html`，**这些文件需要一并提交**：
+构建产物为 `core/ui/console.js`、`core/ui/style.css`、`core/ui/theme-init.js`、`core/ui/plugin-base.css`、`core/ui/plugin-theme.js` 与 `core/ui/console.html`，**这些文件需要一并提交**：
 主干发行包与镜像只收 Git 跟踪文件，运行期不执行 pnpm 或前端构建。
 
 ## 本地预览（不启动主干）
@@ -33,6 +33,6 @@ URL 加 `?theme=light|dark` 可强制主题，便于截图比对。
 
 ## 与主干的关系
 
-- 入口 `core/ui/index.html` 引用 `/ui/console.js` 与 `/ui/style.css`；旧 `core/ui/app.js` 等原生模块保留，供既有测试与回退使用。
+- 默认入口 `/` 仍是旧版 `core/ui/index.html`（引用 `/ui/app.js` 等原生模块）；新版入口为 `/new`（`core/ui/console.html`，引用 `/ui/console.js` 与 `/ui/style.css`）。旧版有「新版控制台」、新版有「旧版控制台」链接可互切，刷新保持当前入口。
 - 插件页面仍由主干通过 iframe 挂载，前端不向插件页注入样式；宿主通过公开的 `/ui/plugin-base.css` 与 `/ui/plugin-theme.js` 提供可选轻量基座和主题同步，规范见 [插件 UI 规范](../architecture/PLUGIN-UI-SPEC.md)。
 - 任何新增资源都要同时加入 `core/web.ts` 的 `/ui/` 静态白名单。

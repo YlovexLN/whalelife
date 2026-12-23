@@ -172,12 +172,12 @@ manifest.apiVersion 在 import 之前检查，省略仍按旧1.x兼容；公开C
 - 真正的未捕获异常仍记录并退出，不将业务异常中的`EPIPE`一概忽略。退出流程防重入，正常信号、关闭异常和启动失败均有10秒退出兜底；截止依赖主线程事件循环可调度，不是对同步死循环的进程外强杀机制。
 - off禁止工具，full按授权执行；ask中可直接放行的调用可运行，需要批准的调用没有队列和批准界面，目前拒绝。full不等于操作系统提权，也不能绕过数据规则。
 - 控制台已有概览、模型服务、使用配置、人格、对话、记忆、插件管理、插件商店、日志和系统设置。插件管理只展示扩展；运行数按实际状态统计，模型数使用有效配置过滤口径。内置核心服务单独展示，不提供启停。
-- 控制台前端正在按[UI 设计规范](UI-SPEC.md)迁移到 `frontend/`（pnpm + Vue 3.6 Vapor + Tailwind v4），构建产物输出到 `core/ui/console.js`、`core/ui/style.css`、`core/ui/theme-init.js`、`core/ui/plugin-base.css` 与 `core/ui/plugin-theme.js`；旧 `core/ui/app.js` 等原生模块仍保留，入口由 `core/ui/index.html` 决定。迁移期间两套代码并存，回退只需还原入口。
+- 控制台前端正在按[UI 设计规范](UI-SPEC.md)迁移到 `frontend/`（pnpm + Vue 3.6 Vapor + Tailwind v4），构建产物输出到 `core/ui/console.js`、`core/ui/style.css`、`core/ui/theme-init.js`、`core/ui/plugin-base.css`、`core/ui/plugin-theme.js` 与 `core/ui/console.html`；默认入口 `/` 仍是旧版 `core/ui/index.html`，新版入口为 `/new`，旧 `core/ui/app.js` 等原生模块仍保留。迁移期间两套代码并存，两版页面的「新版控制台 / 旧版控制台」链接可随时互切，回退只需还原入口。
 - 插件页面可自动出现在设置按钮/导航中，停用后移除；页面容器不是恶意代码沙箱。
 - 插件页面 UI 规范见[插件 UI 规范](PLUGIN-UI-SPEC.md)：小插件可使用宿主公开的 `/ui/plugin-base.css` 与 `/ui/plugin-theme.js` 轻量基座快速获得响应式与明暗适配；自定义 UI 插件保留自己的风格和布局，只需遵守响应式、iframe 容器与主题可读性基线。新控制台会向同源插件 iframe 同步主题变更。
 - HTTP 和 WebSocket 有登录及来源校验，默认本机访问。概览可选择网卡开放局域网访问，并单独设置或移除本机与局域网共用的访问密码。当前会话选择及记忆在服务端；浏览器本地旧ID仅供首次迁移，后续以主干选择为准。
 
-代码：[logger.ts](../core/logger.ts)、[permission.ts](../core/permission.ts)、[web.ts](../core/web.ts)、[console.js](../core/ui/console.js)（由 [frontend/](../frontend/) 构建）、[index.html](../core/ui/index.html)；旧原生模块 [app.js](../core/ui/app.js)、[views.js](../core/ui/views.js)、[memory.js](../core/ui/memory.js)、[extensions.js](../core/ui/extensions.js) 迁移完成前继续保留。
+代码：[logger.ts](../core/logger.ts)、[permission.ts](../core/permission.ts)、[web.ts](../core/web.ts)、[console.js](../core/ui/console.js)（由 [frontend/](../frontend/) 构建）、[console.html](../core/ui/console.html)（`/new` 新版入口）、[index.html](../core/ui/index.html)（默认 `/` 旧版）；旧原生模块 [app.js](../core/ui/app.js)、[views.js](../core/ui/views.js)、[memory.js](../core/ui/memory.js)、[extensions.js](../core/ui/extensions.js) 迁移完成前继续保留。
 
 ### 2.6 已在主干中的通用渠道
 
@@ -193,7 +193,7 @@ manifest.apiVersion 在 import 之前检查，省略仍按旧1.x兼容；公开C
 
 ### 3.1 运行形态与启动
 
-当前为Node.js 24 + TypeScript应用，直接运行.ts；后端使用Node HTTP/WebSocket。控制台前端已开始迁移到 Vue 3.6（Vapor 互操作）+ Tailwind v4，源码在 `frontend/`，构建产物为 `core/ui/console.js` 与 `core/ui/style.css`；尚未迁移的旧页面仍是原生 JavaScript/CSS（`core/ui/app.js` 等）。主进程管理核心服务，每个安装插件独占一个可终止子进程，其中worker执行插件，转发层维持同步接口。记忆与模型配置仍由主进程提供，没有拆成多个部署服务。Runtime.load的闭包路径仅供可信核心组装及测试，安装插件统一走loadPath隔离路径。
+当前为Node.js 24 + TypeScript应用，直接运行.ts；后端使用Node HTTP/WebSocket。控制台前端已开始迁移到 Vue 3.6（Vapor 互操作）+ Tailwind v4，源码在 `frontend/`，构建产物为 `core/ui/console.js`、`core/ui/style.css` 与 `core/ui/console.html`，从 `/new` 进入；默认 `/` 尚未迁移的旧页面仍是原生 JavaScript/CSS（`core/ui/app.js` 等）。主进程管理核心服务，每个安装插件独占一个可终止子进程，其中worker执行插件，转发层维持同步接口。记忆与模型配置仍由主进程提供，没有拆成多个部署服务。Runtime.load的闭包路径仅供可信核心组装及测试，安装插件统一走loadPath隔离路径。
 
 [index.ts](../core/index.ts)负责组装：读配置 → 建立日志/模型配置 → 初始化及迁移记忆、恢复摘要副本 → 准备人格 → 建立LLM、工具、会话和渠道 → 注册核心服务 → 启动Web → 扫描插件 → 发布就绪通知。
 
