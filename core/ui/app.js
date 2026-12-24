@@ -1500,20 +1500,41 @@ class ConsoleApp {
   composerImages() {
     return [...(this.state.pendingImages || [])];
   }
-  // 换到新版控制台（整页跳转）前检查有没有未发送的配文、图片或待确认补充。
-  hasUnsentComposer() {
+  // 换版（整页跳转）会丢什么：未发送的配文/图片（含纯图）、只在本页面的待确认附件、未保存的人格修改。
+  switchLoss() {
+    const items = [];
     const box = $("chat-input");
     const text = (box && box.value) || this.state.chatDraft || "";
-    if (String(text).trim()) return true;
-    if (this.composerImages().length) return true;
-    if (this.unsentNudges.length) return true;
-    if (this.chatDrafts && [...this.chatDrafts.values()].some(value => String(value || "").trim())) return true;
+    if (String(text).trim() || this.composerImages().length || this.unsentNudges.length ||
+        (this.chatDrafts && [...this.chatDrafts.values()].some(value => String(value || "").trim()))) {
+      items.push("未发送的配文或图片");
+    }
+    if (this.pendingAttachmentsAtRisk()) items.push("只在当前页面可恢复的待确认附件");
+    const drafts = this.state.personaDrafts || {};
+    if (Object.values(drafts).some(draft => draft?.dirty)) items.push("未保存的人格修改");
+    return items;
+  }
+  // 待确认附件只在内存里（已降级）或写入会话存储失败：换版后无法恢复。
+  pendingAttachmentsAtRisk() {
+    const entries = this.state.pendingAttachmentsBySession || {};
+    for (const list of Object.values(entries)) {
+      for (const entry of list || []) {
+        if (!entry?.images?.length) continue;
+        if (entry.imagesDegraded === true || this.pendingAttachmentsSaveFailed) return true;
+      }
+    }
     return false;
   }
+  // 换到新版控制台（整页跳转）前检查有没有会丢失的内容。
+  hasUnsentComposer() {
+    return this.switchLoss().length > 0;
+  }
   confirmSwitchConsole(href) {
+    const items = this.switchLoss();
+    const what = items.length ? items.join("、") : "未发送的配文或图片";
     this.dialog(
       "切换控制台",
-      '<p class="hint">当前有未发送的配文或图片，切换控制台后会丢失。确定要继续切换吗？</p>',
+      '<p class="hint">当前有' + e(what) + '，切换控制台后会丢失。确定要继续切换吗？</p>',
       async () => { location.href = href; },
       "继续切换",
       true,

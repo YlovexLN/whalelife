@@ -10,7 +10,8 @@ import ThemeToggle from './ThemeToggle.vue'
 import { route } from '@/lib/router'
 import { requestConsoleSwitch } from '@/lib/console-switch'
 import { sharedConsoleSwitch } from '@/lib/console-switch-state'
-import { hasUnsentDrafts } from '@/lib/chat-drafts'
+import { hasUnsentDrafts, PENDING_SHARED_KEY, pendingRoundsAtRisk, sessionPendingMemory } from '@/lib/chat-drafts'
+import { sharedPersonaDrafts } from '@/lib/persona-drafts'
 
 const props = withDefaults(defineProps<{ status?: any; degraded?: string }>(), {
   status: null,
@@ -24,10 +25,25 @@ const connectionText = computed(() => {
   return props.degraded ? "离线预览" : "连接中…"
 })
 
-// 有未发送的图文时先提示会丢失并允许取消；没有内容则按默认链接直接跳转。
+// 换版会丢什么：未发送的配文/图片（含纯图）、只在本页面的待确认附件、未保存的人格修改。
+function switchLoss() {
+  let stored: string | null = null
+  try {
+    stored = window.sessionStorage.getItem(PENDING_SHARED_KEY)
+  } catch {
+    stored = null
+  }
+  return {
+    chat: hasUnsentDrafts(),
+    pending: pendingRoundsAtRisk(sessionPendingMemory.state, stored),
+    persona: sharedPersonaDrafts.size > 0,
+  }
+}
+
+// 有会丢失的内容时先明确提示并允许取消；没有内容则按默认链接直接跳转。
 function switchLegacy(event: MouseEvent) {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-  if (requestConsoleSwitch(sharedConsoleSwitch, '/', () => hasUnsentDrafts())) event.preventDefault()
+  if (requestConsoleSwitch(sharedConsoleSwitch, '/', switchLoss)) event.preventDefault()
 }
 </script>
 

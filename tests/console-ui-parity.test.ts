@@ -992,3 +992,65 @@ test("换版保护：有未发送的配文或图片时先提示会丢失并可�
   assert.equal(state.open, false);
 });
 
+test("换版丢失提示：纯图、只在本页面的待确认附件与未保存人格修改都会列出，正常待确认图文不误报", async () => {
+  const drafts = await import(new URL("../frontend/src/lib/chat-drafts.ts", import.meta.url).href);
+  const cs = await import(new URL("../frontend/src/lib/console-switch.ts", import.meta.url).href);
+  const img = image("p1");
+  const state = { A: [{ clientId: "web_abc123", text: "配文", at: 1, images: [img] }] };
+  const stored = drafts.serializePendingRounds(state);
+  // 完整写入会话存储：换版后能恢复，不提示。
+  assert.equal(drafts.pendingRoundsAtRisk(state, stored), false);
+  // 已降级（存储里只有配文）：图只在当前页面，提示。
+  const degraded = JSON.stringify({ A: [{ clientId: "web_abc123", text: "配文", at: 1, images: [], imagesDegraded: true }] });
+  assert.equal(drafts.pendingRoundsAtRisk(state, degraded), true);
+  // 写入失败（存储里没有记录）：提示。
+  assert.equal(drafts.pendingRoundsAtRisk(state, null), true);
+  assert.equal(drafts.pendingRoundsAtRisk(state, "{}"), true);
+  // 内存里已无图只剩配文，且配文已落盘：不再提示。
+  const degradedOnly = { A: [{ clientId: "web_abc123", text: "配文", at: 1, images: [], imagesDegraded: true }] };
+  assert.equal(drafts.pendingRoundsAtRisk(degradedOnly, stored), false);
+  // 只有图片没有配文的草稿同样算未发送内容。
+  const pictures = new Map();
+  drafts.stashDraft(pictures, "B", { text: "", attachments: [{ id: "p1" }] });
+  assert.equal(drafts.hasUnsentDrafts(pictures), true);
+  // 提示文案按类别列出，全部无内容时不提示。
+  const text = cs.consoleSwitchLossText({ chat: true, pending: true, persona: true });
+  assert.equal(text, "当前有未发送的配文或图片、只在当前页面可恢复的待确认附件、未保存的人格修改，切换控制台后会丢失。");
+  assert.equal(cs.consoleSwitchLossText({ chat: false, pending: false, persona: false }), "");
+  const s = cs.emptyConsoleSwitchState();
+  assert.equal(cs.requestConsoleSwitch(s, "/", () => ({ chat: false, pending: false, persona: true })), true);
+  assert.match(s.text, /未保存的人格修改/);
+  assert.equal(cs.confirmConsoleSwitch(s), "/");
+  const s2 = cs.emptyConsoleSwitchState();
+  assert.equal(cs.requestConsoleSwitch(s2, "/", () => ({ chat: false, pending: false, persona: false })), false);
+});
+
+test("人格保存核对状态按人格隔离：保存甲不会解除乙的核对锁，重试耗尽后可先重试再保存", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const two = pd.createPersonaSaveOutcome();
+  two.id = "two";
+  two.version = 1;
+  two.verifying = 1;
+  assert.equal(pd.personaVerifyBlocked(two), true);
+  assert.equal(pd.personaVerifyExhausted(two), false);
+  // 乙的回执保存在按人格的表中；甲的回执写入另一个 id 不会顶掉乙的核对状态。
+  const outcomes: any = { two };
+  const one = pd.createPersonaSaveOutcome();
+  one.id = "one";
+  one.version = 1;
+  one.applied = 1;
+  outcomes.one = one;
+  assert.equal(pd.personaVerifyBlocked(outcomes.two), true);
+  assert.notEqual(outcomes.two, outcomes.one);
+  // 自动重试耗尽：解除保存锁定，但标记仍需先核对（保存前会重试，保留草稿）。
+  two.verifying = 0;
+  two.exhausted = true;
+  assert.equal(pd.personaVerifyBlocked(two), false);
+  assert.equal(pd.personaVerifyExhausted(two), true);
+  // 核对成功并应用后不再提示恢复。
+  two.applied = 1;
+  two.exhausted = false;
+  assert.equal(pd.personaVerifyExhausted(two), false);
+  assert.equal(pd.personaVerifyBlocked(two), false);
+});
+

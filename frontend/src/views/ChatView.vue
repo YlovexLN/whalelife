@@ -829,14 +829,15 @@ async function addFiles(files: File[]) {
         attachError.value = "一次最多发送 " + MAX_IMAGES + " 张图片"
         break
       }
-      attachments.value.push({
+      // 赋新数组而不是 push：浅层 watch 也要触发，纯图草稿才会写进换版保护用的草稿表。
+      attachments.value = attachments.value.concat([{
         id: uid(),
         name: file.name || "图片",
         mimeType,
         size: file.size,
         dataUrl,
         base64: dataUrl.slice(comma + 1),
-      })
+      }])
     } catch {
       attachError.value = "读取图片失败，请重试"
     }

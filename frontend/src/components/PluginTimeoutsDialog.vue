@@ -64,15 +64,20 @@ function resetFields(next: PluginTimeoutView) {
   }
 }
 
+// 每次打开/关闭都递增：关闭过的弹窗对应的迟到响应不得重置后来打开的表单草稿。
+let loadSeq = 0
 async function load() {
+  const seq = ++loadSeq
   failure.value = ''
   notice.value = ''
   noticeError.value = false
   try {
     const next = await api<PluginTimeoutView>('/api/plugin-runtime')
+    if (seq !== loadSeq || !props.open) return
     data.value = next
     resetFields(next)
   } catch (error: any) {
+    if (seq !== loadSeq || !props.open) return
     failure.value = String(error?.message ?? '无法读取插件运行设置')
   }
 }
@@ -80,13 +85,21 @@ async function load() {
 watch(
   () => props.open,
   (open) => {
-    if (!open) return
+    if (!open) {
+      // 关闭时作废在途读取：重开后第一次读取返回时不能覆盖新表单。
+      loadSeq += 1
+      return
+    }
     search.value = ''
     data.value = null
     void load()
   },
   { immediate: true },
 )
+
+onUnmounted(() => {
+  loadSeq += 1
+})
 
 // 列表刷新后新出现的插件补上输入框（跟随全局）。
 watch(pluginList, (list) => {
@@ -299,9 +312,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               :key="plugin.id"
               class="plugin-timeout-item flex flex-wrap items-center gap-2 rounded-lg border border-border px-3 py-2"
             >
-              <div class="plugin-timeout-name min-w-0 flex-1">
-                <strong class="mr-2 text-[13px]">{{ plugin.name || plugin.id }}</strong>
-                <code class="text-[11px] text-muted-foreground">{{ plugin.id }}</code>
+              <div class="plugin-timeout-name min-w-0 w-full text-[13px] sm:w-auto sm:flex-1">
+                <strong class="mr-2 break-words">{{ plugin.name || plugin.id }}</strong>
+                <code class="text-[11px] break-all text-muted-foreground">{{ plugin.id }}</code>
                 <small class="plugin-timeout-live ml-2 block text-[11px] text-warning">
                   {{ pluginTimeoutInfo(data, plugin.id).pending ? '运行中 ' + pluginTimeoutInfo(data, plugin.id).live + ' 毫秒，待重载' : '' }}
                 </small>

@@ -298,6 +298,41 @@ export function hasUnsentDrafts(drafts: Map<string, Draft> = sessionDrafts): boo
   return false
 }
 
+/**
+ * 待确认附件是否只在当前页面可恢复：轮次里还有图只在内存（已降级）或写入会话存储失败，
+ * 换版（整页跳转）后无法恢复，需要先提示。完整写入 sessionStorage 的记录换版后仍能恢复，无需提示；
+ * 内存里已无图（上一版已降级）只剩配文时，配文已落盘即不再提示。
+ */
+export function pendingRoundsAtRisk(state: PendingRounds, storedRaw: string | null | undefined): boolean {
+  const stored = parsePendingRounds(storedRaw)
+  for (const [sid, list] of Object.entries(state)) {
+    if (!list.length) continue
+    const persisted = stored[sid] ?? []
+    for (const entry of list) {
+      const match = entry.clientId
+        ? persisted.find((item) => item.clientId === entry.clientId)
+        : persisted.find(
+            (item) =>
+              !item.clientId &&
+              item.text === entry.text &&
+              item.at === entry.at &&
+              item.images.length === entry.images.length &&
+              item.images.every((img, index) => img.dataUrl === entry.images[index]?.dataUrl),
+          )
+      if (!entry.images.length) {
+        if (entry.text && (!match || match.text !== entry.text)) return true
+        continue
+      }
+      if (entry.imagesDegraded === true) return true
+      if (!match) return true
+      if (match.text !== entry.text) return true
+      if (match.images.length !== entry.images.length) return true
+      if (entry.images.some((img, index) => match.images[index]?.dataUrl !== img.dataUrl)) return true
+    }
+  }
+  return false
+}
+
 export function pendingFor(state: PendingRounds, session: string): PendingRound[] {
   return state[session] ?? []
 }

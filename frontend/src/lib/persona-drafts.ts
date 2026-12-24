@@ -79,16 +79,19 @@ export interface PersonaSaveSubmission {
 }
 
 /**
- * 保存成功结果：挂载中的页面（包括保存发起页卸载后重建的页面）据此同步配置快照、当前聊天人格标记、
- * 草稿基线与提示。version/applied 让同一结果只应用一次；卸载期间到达的结果在下次挂载时补应用。
+ * 每个目标人格各自的保存成功结果：挂载中的页面（包括保存发起页卸载后重建的页面）据此同步配置快照、
+ * 当前聊天人格标记、草稿基线与提示。version/applied 让同一结果只应用一次；卸载期间到达的结果在下次挂载时补应用。
+ * 状态按人格 id 分开存放：保存甲不得覆盖乙尚未完成的核对、锁与回执（P9/P10）。
  * configRevisionBefore 记录提交时使用的配置版本：挂载时若已读到更新的列表，只按内容更新草稿基线，
  * 不再用旧回执里的配置快照覆盖较新的读取结果。
  */
-export const sharedPersonaSaveOutcome: {
+export interface PersonaSaveOutcomeState {
   version: number
   applied: number
   /** 正在向服务端核对最新配置的保存回执版本（0 表示没有待核对的结果）。 */
   verifying: number
+  /** 自动核对重试已耗尽：保存按钮不再锁定，但保存前必须先重试核对，保留草稿。 */
+  exhausted: boolean
   /** 最近一次核对失败的原因；恢复核对成功后清空。 */
   verifyError: string
   seq: number
@@ -102,20 +105,44 @@ export const sharedPersonaSaveOutcome: {
   /** 本次是否「保存并启用」：确认提示要根据最终真实的当前聊天人格给出。 */
   activate: boolean
   notice: string
-} = {
-  version: 0,
-  applied: 0,
-  verifying: 0,
-  verifyError: '',
-  seq: 0,
-  id: '',
-  config: null,
-  persona: null,
-  submitted: null,
-  configRevisionBefore: '',
-  configReadAtSubmit: 0,
-  activate: false,
-  notice: '',
+}
+
+export function createPersonaSaveOutcome(): PersonaSaveOutcomeState {
+  return {
+    version: 0,
+    applied: 0,
+    verifying: 0,
+    exhausted: false,
+    verifyError: '',
+    seq: 0,
+    id: '',
+    config: null,
+    persona: null,
+    submitted: null,
+    configRevisionBefore: '',
+    configReadAtSubmit: 0,
+    activate: false,
+    notice: '',
+  }
+}
+
+/** 按人格保存的最近一次回执：站内切页重建后仍保留，等待核对的结果不会因保存别人格而丢失。 */
+export const sharedPersonaSaveOutcomes: Record<string, PersonaSaveOutcomeState> = {}
+
+/** 正在应用的保存回执（按人格）：避免同一份回执被两个页面实例同时核对。 */
+export const sharedPersonaApplyInFlight: Map<string, { version: number; promise: Promise<void> }> = new Map()
+
+/** 该人格是否因核对未完成而暂时禁止保存（重试耗尽后允许保存，由保存动作先重试核对）。 */
+export function personaVerifyBlocked(outcome: PersonaSaveOutcomeState | undefined): boolean {
+  if (!outcome) return false
+  if (!outcome.version || outcome.version === outcome.applied) return false
+  return outcome.verifying > 0 && !outcome.exhausted
+}
+
+/** 该人格是否有自动核对已耗尽、尚未应用的回执：保存前必须先重试核对，保留草稿。 */
+export function personaVerifyExhausted(outcome: PersonaSaveOutcomeState | undefined): boolean {
+  if (!outcome) return false
+  return !!outcome.version && outcome.version !== outcome.applied && outcome.exhausted === true
 }
 
 /**

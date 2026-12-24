@@ -11,15 +11,31 @@ import { navigation, navigate, routeId, pluginHash } from '@/lib/router'
 import { cn } from '@/lib/utils'
 import { requestConsoleSwitch } from '@/lib/console-switch'
 import { sharedConsoleSwitch } from '@/lib/console-switch-state'
-import { hasUnsentDrafts } from '@/lib/chat-drafts'
+import { hasUnsentDrafts, PENDING_SHARED_KEY, pendingRoundsAtRisk, sessionPendingMemory } from '@/lib/chat-drafts'
+import { sharedPersonaDrafts } from '@/lib/persona-drafts'
 
 const props = withDefaults(defineProps<{ open?: boolean; status?: any }>(), { open: false, status: null })
 const emit = defineEmits<{ (event: "close"): void }>()
 
-// 有未发送的图文时先提示会丢失并允许取消；没有内容则按默认链接直接跳转。
+// 换版会丢什么：未发送的配文/图片（含纯图）、只在本页面的待确认附件、未保存的人格修改。
+function switchLoss() {
+  let stored: string | null = null
+  try {
+    stored = window.sessionStorage.getItem(PENDING_SHARED_KEY)
+  } catch {
+    stored = null
+  }
+  return {
+    chat: hasUnsentDrafts(),
+    pending: pendingRoundsAtRisk(sessionPendingMemory.state, stored),
+    persona: sharedPersonaDrafts.size > 0,
+  }
+}
+
+// 有会丢失的内容时先明确提示并允许取消；没有内容则按默认链接直接跳转。
 function switchLegacy(event: MouseEvent) {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-  if (requestConsoleSwitch(sharedConsoleSwitch, '/', () => hasUnsentDrafts())) {
+  if (requestConsoleSwitch(sharedConsoleSwitch, '/', switchLoss)) {
     event.preventDefault()
     // 窄屏抽屉打开时先收起，避免挡住确认框之后的顶栏入口。
     emit('close')
