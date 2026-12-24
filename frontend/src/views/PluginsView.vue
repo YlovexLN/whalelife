@@ -39,6 +39,7 @@ import {
   type MarketPermissionView,
 } from '@/lib/marketplace'
 import { navigate, navigateHash } from '@/lib/router'
+import PluginTimeoutsDialog from '@/components/PluginTimeoutsDialog.vue'
 
 type CatalogCommunityEntry = {
   id: string
@@ -74,6 +75,7 @@ const emit = defineEmits<{ (event: "refresh"): void }>()
 
 const pending = ref<string>("")
 const failure = ref<string>("")
+const timeoutsOpen = ref(false)
 const communityCatalog = ref<CatalogCommunityEntry[]>([])
 const communityPlans = ref<CommunityPlanEntry[] | null>(null)
 const brokenIcons = ref<Record<string, boolean>>({})
@@ -531,6 +533,13 @@ onMounted(() => {
         <span class="tabular-nums">{{ plugins.length }}</span> 个插件
       </Badge>
       <Button variant="outline" size="sm" @click="emit('refresh')"><Icon name="refresh" />刷新</Button>
+      <Button
+        id="plugin-timeouts-open"
+        variant="outline"
+        size="sm"
+        title="高级设置：插件调用时长（超时会切割该插件）"
+        @click="timeoutsOpen = true"
+      ><Icon name="bolt" />调用超时（高级）</Button>
       <Button size="sm" @click="navigate('store')"><Icon name="spark" />插件商店</Button>
     </template>
   </PageHeader>
@@ -927,4 +936,5 @@ onMounted(() => {
       </CardContent>
     </Card>
   </section>
+  <PluginTimeoutsDialog :open="timeoutsOpen" :status="status" @close="timeoutsOpen = false" @refresh="emit('refresh')" />
 </template>

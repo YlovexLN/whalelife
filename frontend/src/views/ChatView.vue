@@ -215,6 +215,11 @@ watch(sessionId, (next) => {
   loadDraft(next)
 })
 
+// 输入或图片一变就写进草稿表：换版跳转前（离开本页前）也能据此判断有没有未发送的图文。
+watch([composer, attachments], () => {
+  stashDraft()
+})
+
 // ---- 待确认附件（断线/未确认轮次） ----
 // 与旧控制台共用 sessionStorage('pending-attachments') 的旧格式：
 // { [session]: [{ clientId, text, at, images: [{ dataUrl, mimeType, ... }], imagesDegraded? }] }

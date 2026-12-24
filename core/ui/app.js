@@ -182,6 +182,12 @@ class ConsoleApp {
     };
     $("login-password-eye").onclick = event => togglePassword($("password"), event.currentTarget, "访问密码");
     $("refresh").onclick = () => this.reload();
+    $("switch-new-console")?.addEventListener("click", (event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (!this.hasUnsentComposer()) return;
+      event.preventDefault();
+      this.confirmSwitchConsole("/new");
+    });
     $("menu-toggle").onclick = () => {
       if (innerWidth <= 760) {
         document.body.classList.toggle("sidebar-open");
@@ -1493,6 +1499,25 @@ class ConsoleApp {
   }
   composerImages() {
     return [...(this.state.pendingImages || [])];
+  }
+  // 换到新版控制台（整页跳转）前检查有没有未发送的配文、图片或待确认补充。
+  hasUnsentComposer() {
+    const box = $("chat-input");
+    const text = (box && box.value) || this.state.chatDraft || "";
+    if (String(text).trim()) return true;
+    if (this.composerImages().length) return true;
+    if (this.unsentNudges.length) return true;
+    if (this.chatDrafts && [...this.chatDrafts.values()].some(value => String(value || "").trim())) return true;
+    return false;
+  }
+  confirmSwitchConsole(href) {
+    this.dialog(
+      "切换控制台",
+      '<p class="hint">当前有未发送的配文或图片，切换控制台后会丢失。确定要继续切换吗？</p>',
+      async () => { location.href = href; },
+      "继续切换",
+      true,
+    );
   }
   rememberPendingAttachments(pending) {
     if (!pending?.images.length) return;

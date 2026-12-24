@@ -33,8 +33,10 @@ import {
   notePersonaTargetApplied,
   pendingForSubmit,
   personaConfigReadSeq,
+  personaListMeta,
   personaOutcomeOutdated,
   personaSaveKeptLatestList,
+  personaSaveNeedsVerify,
   personaTargetSuperseded,
   sameCreateSubmission,
   startPersonaMutation,
@@ -392,9 +394,13 @@ async function performReload() {
   clearPromptForm()
   await loadConfig()
   await loadPrompt(selectedId.value)
+  // 重新读取后若还有未核对完的保存回执（之前核对失败），顺手再核对一次。
+  if (saveOutcome.version && saveOutcome.version !== saveOutcome.applied) void applySaveOutcome(true)
 }
 
 const saveOutcome = reactive(sharedPersonaSaveOutcome)
+// 保存回执正在向服务端核对最新配置：该人格暂时不能保存，避免拿写入前的名称/模型覆盖别处的修改。
+const saveVerifyPending = computed(() => saveOutcome.verifying > 0 && saveOutcome.id === selectedId.value)
 
 /**
  * 应用保存成功结果：列表快照、当前聊天人格标记、提示与草稿基线都以服务端结果为准。
@@ -421,8 +427,10 @@ function reconcileSavedBaseline() {
   // 旧回执的名称/模型可能已过期：名称/模型基线以当前列表最新值为准，
   // 避免下一次只补写正文时把旧回执的名称/模型写回磁盘。
   const meta = personas.value.find((item: any) => item.id === id)
-  const currentName = meta ? String(meta.name ?? '') : savedName
-  const currentModel = meta && typeof meta.model === 'string' ? meta.model : savedModel
+  // 人格存在但未指定专属模型（列表不带 model）时按跟随默认（空串）处理，不能沿用旧回执的模型值。
+  const latestMeta = personaListMeta(meta, { name: savedName, model: savedModel })
+  const currentName = latestMeta.name
+  const currentModel = latestMeta.model
   const draft = personaDrafts.get(id)
   const draftIsNewer =
     !!draft &&
@@ -488,23 +496,53 @@ function setSaveNotice(savedName: string) {
 }
 
 let waitingSaveOutcome = 0
+// 回执应用（含向服务端核对最新配置）是异步的：页面卸载后由重新挂载的页面接手，
+// 「已应用」只在结果真正写进列表、表单与草稿之后才推进；核对期间该人格禁止保存。
+let applyAlive = true
+let applyInFlight: { version: number; promise: Promise<void> } | null = null
+let verifyRetryTimer: ReturnType<typeof setTimeout> | null = null
+let verifyRetryCount = 0
 
-async function applySaveOutcome(skipConfig = false) {
-  if (saveOutcome.version === saveOutcome.applied) return
-  // 列表正在重新读取：等这次读取落地后再应用，避免把旧回执或旧列表写进表单/草稿。
-  if (!skipConfig && loading.value) {
-    waitingSaveOutcome = saveOutcome.version
+function clearVerifyRetry() {
+  if (verifyRetryTimer) clearTimeout(verifyRetryTimer)
+  verifyRetryTimer = null
+  verifyRetryCount = 0
+}
+
+function scheduleVerifyRetry(version: number) {
+  if (!applyAlive) return
+  if (verifyRetryTimer) clearTimeout(verifyRetryTimer)
+  verifyRetryCount += 1
+  if (verifyRetryCount > 6) {
+    verifyRetryTimer = null
+    setNotice('人格已保存，但未能核对最新配置：请刷新页面或重新读取后再保存。')
     return
   }
-  waitingSaveOutcome = 0
-  const version = saveOutcome.version
-  saveOutcome.applied = version
+  verifyRetryTimer = setTimeout(() => {
+    verifyRetryTimer = null
+    if (!applyAlive || saveOutcome.version !== version || saveOutcome.applied === version) return
+    void applySaveOutcome(true)
+  }, 300 * verifyRetryCount)
+}
+
+/**
+ * 应用一份保存回执：先判断是否已被更晚的操作/结果取代（只需最新列表即可定案）；
+ * 若提交后重读过列表而版本与回执不同，先向服务端核对最新配置，确认后才更新列表、表单、草稿基线与提示。
+ * 核对期间 saveOutcome.verifying 锁住该人格的保存；核对失败时不套用旧快照，保持锁定并稍后重试。
+ */
+async function runSaveOutcomeApply(version: number, skipConfig: boolean): Promise<void> {
+  const id = saveOutcome.id
+  const submitted = saveOutcome.submitted
+  const saved = saveOutcome.persona
   // 已有更晚发起的操作结果先被应用（配置版本可能因内容回到原值而相同）：旧回执不得覆盖较新的列表与当前标记。
   if (!applyPersonaMutation(saveOutcome.seq)) {
     if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline()
+    saveOutcome.applied = version
+    saveOutcome.verifying = 0
     return
   }
-  // 结果晚于后续成功操作才到达（如启用回执之后又保存/启用/删除了别人格）：旧回执不再覆盖较新的列表与当前标记。
+  // 结果晚于后续成功操作才到达（如启用回执之后又保存/启用/删除了别人格）：旧回执不再覆盖较新的列表与当前标记，
+  // 只按最新列表推进该人格的名称/模型基线（把真正补写的正文与最新名称、模型合并）。
   if (
     personaOutcomeOutdated(
       saveOutcome.configRevisionBefore,
@@ -513,50 +551,61 @@ async function applySaveOutcome(skipConfig = false) {
     )
   ) {
     if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline()
+    saveOutcome.applied = version
+    saveOutcome.verifying = 0
     return
   }
-  const id = saveOutcome.id
-  const submitted = saveOutcome.submitted
-  const saved = saveOutcome.persona
   const nextConfigRevision = String(saveOutcome.config?.revision ?? '')
-  const savedRevision = saved ? String(saved.revision ?? '') : ''
-  const savedName = saved ? String(saved.name ?? submitted?.name ?? '') : (submitted?.name ?? '')
-  const savedModel = saved
-    ? (typeof saved.model === 'string' ? saved.model : '')
-    : (submitted?.model ?? '')
-  const savedPrompt = saved ? String(saved.prompt ?? submitted?.prompt ?? '') : (submitted?.prompt ?? '')
-  // 保存等待期间（含切页重建后）重新读取过配置：模块级读取代号避免重建后局部计数复位，
-  // 读取仍在途中同样不能拿旧回执的快照覆盖（回执里的列表与当前聊天人格已被那次读取取代）。
+  // 保存等待期间（含切页重建后）重新读取过配置：模块级读取代号避免重建后局部计数复位。
   const keptList = personaSaveKeptLatestList({
     skipConfig,
     reading: loading.value,
     readAtSubmit: saveOutcome.configReadAtSubmit,
     readNow: personaConfigReadSeq(),
   })
-  if (!keptList) {
-    if (saveOutcome.config) applyConfigSnapshot(saveOutcome.config)
-    else void loadConfig()
-  } else if (!config.value) {
-    void loadConfig()
-  }
-  // 重读过的列表版本与回执不同：它可能只是写入之前的读取（Save 请求等待期间切页读到旧列表），
-  // 也可能是写入后别处又改过；不能拿这份版本不明的列表直接覆盖刚保存的表单/草稿，先重读一次再应用。
-  if (keptList && saveOutcome.config && String(config.value?.revision ?? '') !== nextConfigRevision) {
+  const needsVerify = personaSaveNeedsVerify({
+    keptList,
+    hasOutcomeConfig: !!saveOutcome.config,
+    currentRevision: String(config.value?.revision ?? ''),
+    outcomeRevision: nextConfigRevision,
+  })
+  if (needsVerify) {
+    // 核对完成前表单/草稿可能还带着写入前的名称与模型：先锁住该人格的保存，再读取最新配置。
+    saveOutcome.verifying = version
     let latest: any = null
     try {
       latest = await api<any>('/api/model-config')
-    } catch {
-      latest = null
-    }
-    // 等待期间已有更晚的结果先应用，或这次结果已被新结果替代：丢弃本次迟到的应用。
-    if (saveOutcome.version !== version || saveOutcome.applied !== version) return
-    if (!applyPersonaMutation(saveOutcome.seq)) {
-      if (!personaTargetSuperseded(saveOutcome.id, saveOutcome.seq)) reconcileSavedBaseline()
+    } catch (caught: any) {
+      if (!applyAlive || saveOutcome.version !== version || saveOutcome.applied === version) return
+      saveOutcome.verifyError = String(caught?.message ?? '无法读取最新配置')
+      setNotice('人格已保存，但暂时无法核对最新配置，正在重试…')
+      scheduleVerifyRetry(version)
       return
     }
-    if (latest) applyConfigSnapshot(latest)
-    else applyConfigSnapshot(saveOutcome.config)
+    if (!applyAlive || saveOutcome.version !== version || saveOutcome.applied === version) return
+    if (!latest || typeof latest !== 'object') {
+      saveOutcome.verifyError = '无法读取最新配置'
+      setNotice('人格已保存，但暂时无法核对最新配置，正在重试…')
+      scheduleVerifyRetry(version)
+      return
+    }
+    clearVerifyRetry()
+    saveOutcome.verifyError = ''
+    saveOutcome.verifying = 0
+    applyConfigSnapshot(latest)
+  } else {
+    saveOutcome.verifying = 0
+    if (!keptList) {
+      if (saveOutcome.config) applyConfigSnapshot(saveOutcome.config)
+      else void loadConfig()
+    } else if (!config.value) {
+      void loadConfig()
+    }
   }
+  const savedRevision = saved ? String(saved.revision ?? '') : ''
+  const savedName = saved ? String(saved.name ?? submitted?.name ?? '') : (submitted?.name ?? '')
+  const savedModel = saved ? (typeof saved.model === 'string' ? saved.model : '') : (submitted?.model ?? '')
+  const savedPrompt = saved ? String(saved.prompt ?? submitted?.prompt ?? '') : (submitted?.prompt ?? '')
   notePersonaTargetApplied(id, saveOutcome.seq)
   const freshRevision = String(config.value?.revision ?? '')
   if (keptList) {
@@ -567,10 +616,9 @@ async function applySaveOutcome(skipConfig = false) {
   }
   // 最新列表里读到的人格：旧回执的名称/模型可能已被别处恢复或改名，不能拿来回填表单。
   const freshMeta = keptList ? personas.value.find((item: any) => item.id === id) : null
-  const freshName = freshMeta ? String(freshMeta.name ?? savedName) : savedName
-  const freshModel = freshMeta ? (typeof freshMeta.model === 'string' ? freshMeta.model : '') : savedModel
-  const targetName = freshMeta ? freshName : savedName
-  const targetModel = freshMeta ? freshModel : savedModel
+  const fresh = personaListMeta(freshMeta, { name: savedName, model: savedModel })
+  const targetName = fresh.name
+  const targetModel = fresh.model
   // 已读到较新列表且该人格仍在其中：配置版本以最新读取为准；未改动的名称/模型也用最新列表值作基线。
   const formConfigRevision = keptList ? (freshMeta ? freshRevision : '') : nextConfigRevision
   if (submitted) {
@@ -632,18 +680,56 @@ async function applySaveOutcome(skipConfig = false) {
       }
     }
   }
+  saveOutcome.applied = version
+  saveOutcome.verifying = 0
   emit('refresh')
+}
+
+async function applySaveOutcome(skipConfig = false) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const version = saveOutcome.version
+    if (!version || version === saveOutcome.applied) return
+    // 列表正在重新读取：等这次读取落地后再应用，避免把旧回执或旧列表写进表单/草稿。
+    if (!skipConfig && loading.value) {
+      waitingSaveOutcome = version
+      return
+    }
+    waitingSaveOutcome = 0
+    if (applyInFlight && applyInFlight.version === version) {
+      // 上一次应用（可能来自已卸载的页面实例）还在核对：等它结束后由本实例接着核对。
+      await applyInFlight.promise
+      skipConfig = true
+      continue
+    }
+    const run = runSaveOutcomeApply(version, skipConfig).finally(() => {
+      if (applyInFlight && applyInFlight.promise === run) applyInFlight = null
+    })
+    applyInFlight = { version, promise: run }
+    try {
+      await run
+    } catch {
+      // 状态未落定：保持待核对，稍后由重试或重新挂载继续。
+    }
+    return
+  }
 }
 
 watch(
   () => saveOutcome.version,
   () => {
+    // 新回执重置核对重试计数，旧的失败提示不再沿用。
+    clearVerifyRetry()
+    saveOutcome.verifyError = ''
     void applySaveOutcome()
   },
 )
 
 async function saveSelected(activate: boolean) {
   if (!selected.value || !config.value || saving.value || !promptReady.value || targetDeleting.value) return
+  if (saveVerifyPending.value) {
+    error.value = '正在核对刚保存的人格配置，请稍候再保存。'
+    return
+  }
   const targetId = selectedId.value
   const trimmedName = editName.value.trim()
   if (!trimmedName) {
@@ -1473,6 +1559,9 @@ function nextTransfer() {
 }
 
 onUnmounted(() => {
+  // 本实例不再接管保存回执的应用：未核对完的回执由重新挂载的页面接手（applied 未推进）。
+  applyAlive = false
+  clearVerifyRetry()
   // 站内切页不丢草稿与编辑锁：保存当前表单到共享草稿表；锁保留到保存/明确放弃为止。
   syncLoadedDraft()
   // 列表还没加载出有效选择时保留上次记录的编辑对象，避免中途再切页把记忆清空。
@@ -1704,12 +1793,12 @@ onMounted(async () => {
             </Button>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" :disabled="saving || targetDeleting || !dirty || !promptReady" @click="saveSelected(false)">
+            <Button variant="outline" size="sm" :disabled="saving || targetDeleting || !dirty || !promptReady || saveVerifyPending" @click="saveSelected(false)">
               <Icon name="check" />{{ saving ? '保存中…' : '保存' }}
             </Button>
             <Button
               size="sm"
-              :disabled="saving || targetDeleting || !promptReady || (!dirty && selected.id === activePersona)"
+              :disabled="saving || targetDeleting || !promptReady || saveVerifyPending || (!dirty && selected.id === activePersona)"
               @click="saveSelected(true)"
             >
               <Icon name="spark" />{{ selected.id === activePersona ? '保存并保持启用' : '保存并启用' }}

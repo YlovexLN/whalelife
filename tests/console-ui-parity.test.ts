@@ -884,3 +884,111 @@ test("人格保存回执按字段合并：只补写正文不覆盖最新列表�
   });
 });
 
+
+test("人格保存回执需先核对最新配置，未指定模型按跟随默认合并", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  // 提交后重读过列表且版本与回执不同：必须再向服务端核对一次。
+  assert.equal(pd.personaSaveNeedsVerify({ keptList: true, hasOutcomeConfig: true, currentRevision: "r0", outcomeRevision: "r1" }), true);
+  // 列表版本已等于回执版本：无需再核对。
+  assert.equal(pd.personaSaveNeedsVerify({ keptList: true, hasOutcomeConfig: true, currentRevision: "r1", outcomeRevision: "r1" }), false);
+  // 未重读列表（同一页面）：直接用回执快照。
+  assert.equal(pd.personaSaveNeedsVerify({ keptList: false, hasOutcomeConfig: true, currentRevision: "r0", outcomeRevision: "r1" }), false);
+  // 回执自身没带配置快照：必须重读。
+  assert.equal(pd.personaSaveNeedsVerify({ keptList: true, hasOutcomeConfig: false, currentRevision: "r1", outcomeRevision: "" }), true);
+  // 人格存在但未指定专属模型（列表没有 model 字段）：按跟随默认（空串）处理，不能沿用旧回执里的 chat。
+  assert.deepEqual(pd.personaListMeta({ id: "two", name: "合成乙" }, { name: "合成乙更名", model: "chat" }), { name: "合成乙", model: "" });
+  assert.deepEqual(pd.personaListMeta({ id: "two", name: "合成乙另取名", model: "chat" }, { name: "合成乙更名", model: "" }), {
+    name: "合成乙另取名",
+    model: "chat",
+  });
+  // 人格已不在列表里：退回回执里的值。
+  assert.deepEqual(pd.personaListMeta(undefined, { name: "合成乙更名", model: "chat" }), { name: "合成乙更名", model: "chat" });
+});
+
+test("插件调用超时设置：保存值与运行值分开显示，留空跟随全局", async () => {
+  const pt = await import(new URL("../frontend/src/lib/plugin-timeouts.ts", import.meta.url).href);
+  const view = {
+    revision: "r1",
+    callTimeoutMs: 600111,
+    defaultCallTimeoutMs: 600000,
+    bounds: { min: 100, max: 3600000 },
+    callTimeouts: { two: 900000 },
+    activeGlobalMs: 600000,
+    activeCallTimeouts: { two: 600000 },
+  };
+  // 全局：保存值 600111，运行值仍是 600000（重启后才生效）。
+  assert.equal(view.callTimeoutMs, 600111);
+  assert.equal(view.activeGlobalMs, 600000);
+  const one = pt.pluginTimeoutInfo(view, "one");
+  assert.equal(one.own, undefined);
+  assert.equal(one.live, undefined);
+  assert.equal(one.pending, false);
+  assert.match(one.tip, /600000/);
+  // 单插件：保存 900000，运行中仍按 600000，标待重载。
+  const two = pt.pluginTimeoutInfo(view, "two");
+  assert.equal(two.own, 900000);
+  assert.equal(two.live, 600000);
+  assert.equal(two.pending, true);
+  assert.match(two.tip, /运行中的进程按 600000 毫秒/);
+  // 运行到的值与保存值一致后不再提示待重载。
+  const settled = pt.pluginTimeoutInfo({ ...view, activeCallTimeouts: { two: 900000 } }, "two");
+  assert.equal(settled.pending, false);
+  assert.equal(pt.pluginTimeoutWillReload(view, { id: "two", status: "active" }), true);
+  assert.equal(pt.pluginTimeoutWillReload({ ...view, activeCallTimeouts: {} }, { id: "one", status: "stopped" }), false);
+  // 输入校验：全局必填，单插件允许留空（提交 null 跟随全局）。
+  assert.deepEqual(pt.parsePluginTimeout("600111", view.bounds, false), { ok: true, value: 600111, error: "" });
+  assert.equal(pt.parsePluginTimeout("", view.bounds, false).ok, false);
+  assert.deepEqual(pt.parsePluginTimeout("", view.bounds, true), { ok: true, value: null, error: "" });
+  assert.equal(pt.parsePluginTimeout("99", view.bounds, true).ok, false);
+  assert.equal(pt.parsePluginTimeout("9200.5", view.bounds, true).ok, false);
+  assert.equal(pt.parsePluginTimeout("99999999", view.bounds, true).ok, false);
+  // 保存回执：区分已保存并重载 / 重载失败 / 未确认重载 / 仅保存。
+  assert.deepEqual(pt.pluginTimeoutSaveOutcome({ reloaded: [{ id: "two", ok: true }] }, "two", true), { text: "已保存并重载", failed: false, error: "" });
+  assert.equal(pt.pluginTimeoutSaveOutcome({ reloaded: [{ id: "two", ok: false, error: "x" }] }, "two", true).text, "已保存，重载失败");
+  assert.equal(pt.pluginTimeoutSaveOutcome({}, "two", true).text, "已保存，未确认重载");
+  assert.equal(pt.pluginTimeoutSaveOutcome({}, "two", false).text, "已保存");
+});
+
+test("插件调用超时设置：保存后重读只更新未编辑字段，改过的字段遇服务端变化保留草稿并标冲突", async () => {
+  const pt = await import(new URL("../frontend/src/lib/plugin-timeouts.ts", import.meta.url).href);
+  // 未编辑的字段跟随服务端。
+  const clean = pt.mergeTimeoutField({ draft: "600000", base: "600000" }, "600111");
+  assert.deepEqual(clean, { field: { draft: "600111", base: "600111" }, conflict: false });
+  // 改过但服务端没变：保留草稿，不冲突。
+  const edited = pt.mergeTimeoutField({ draft: "700000", base: "600000" }, "600000");
+  assert.deepEqual(edited, { field: { draft: "700000", base: "600000" }, conflict: false });
+  // 改过且服务端也变了：保留草稿并标冲突（旧版本号不再更新，须重开窗口核对）。
+  const conflict = pt.mergeTimeoutField({ draft: "700000", base: "600000" }, "600111");
+  assert.equal(conflict.conflict, true);
+  assert.deepEqual(conflict.field, { draft: "700000", base: "600000" });
+});
+
+test("换版保护：有未发送的配文或图片时先提示会丢失并可取消；清空后直接放行", async () => {
+  const drafts = await import(new URL("../frontend/src/lib/chat-drafts.ts", import.meta.url).href);
+  const cs = await import(new URL("../frontend/src/lib/console-switch.ts", import.meta.url).href);
+  const map = new Map();
+  assert.equal(drafts.hasUnsentDrafts(map), false);
+  assert.equal(cs.requestConsoleSwitch(cs.emptyConsoleSwitchState(), "/", () => drafts.hasUnsentDrafts(map)), false);
+  // 只有空白也不算未发送内容。
+  drafts.stashDraft(map, "A", { text: "   ", attachments: [] });
+  assert.equal(drafts.hasUnsentDrafts(map), false);
+  // 有配文：拦截并提示，取消后内容不动；确认后返回跳转地址。
+  drafts.stashDraft(map, "A", { text: "未发送的配文", attachments: [] });
+  assert.equal(drafts.hasUnsentDrafts(map), true);
+  const state = cs.emptyConsoleSwitchState();
+  assert.equal(cs.requestConsoleSwitch(state, "/", () => drafts.hasUnsentDrafts(map)), true);
+  assert.equal(state.open, true);
+  assert.equal(state.text, cs.CONSOLE_SWITCH_LOSS_TEXT);
+  cs.cancelConsoleSwitch(state);
+  assert.equal(state.open, false);
+  assert.equal(drafts.readDraft(map, "A").text, "未发送的配文");
+  // 只有图片（无配文）同样拦截。
+  const pictures = new Map();
+  drafts.stashDraft(pictures, "B", { text: "", attachments: [{ id: "p1" }] });
+  assert.equal(drafts.hasUnsentDrafts(pictures), true);
+  // 取消后再次点击仍会拦截；确认换版返回目标地址并关闭提示。
+  cs.requestConsoleSwitch(state, "/", () => drafts.hasUnsentDrafts(map));
+  assert.equal(cs.confirmConsoleSwitch(state), "/");
+  assert.equal(state.open, false);
+});
+

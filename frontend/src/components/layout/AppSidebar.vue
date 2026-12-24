@@ -9,9 +9,22 @@ import Icon from '@/components/ui/Icon.vue'
 import ThemeToggle from './ThemeToggle.vue'
 import { navigation, navigate, routeId, pluginHash } from '@/lib/router'
 import { cn } from '@/lib/utils'
+import { requestConsoleSwitch } from '@/lib/console-switch'
+import { sharedConsoleSwitch } from '@/lib/console-switch-state'
+import { hasUnsentDrafts } from '@/lib/chat-drafts'
 
 const props = withDefaults(defineProps<{ open?: boolean; status?: any }>(), { open: false, status: null })
 const emit = defineEmits<{ (event: "close"): void }>()
+
+// 有未发送的图文时先提示会丢失并允许取消；没有内容则按默认链接直接跳转。
+function switchLegacy(event: MouseEvent) {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+  if (requestConsoleSwitch(sharedConsoleSwitch, '/', () => hasUnsentDrafts())) {
+    event.preventDefault()
+    // 窄屏抽屉打开时先收起，避免挡住确认框之后的顶栏入口。
+    emit('close')
+  }
+}
 
 // 规范 4.1：桌面固定 w-[232px]，平板收窄，移动端整块抽屉。
 const asideClass = computed(() =>
@@ -148,6 +161,7 @@ function pageHref(path: string) {
       <a
         id="switch-legacy-console-sidebar"
         href="/"
+        @click="switchLegacy"
         class="flex items-center gap-2 rounded-lg px-2 py-2 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
       >返回旧版控制台</a>
       <ThemeToggle />

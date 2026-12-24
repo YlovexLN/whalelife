@@ -7,6 +7,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import LoginScreen from './components/layout/LoginScreen.vue'
 import AppShell from './components/layout/AppShell.vue'
+import ConsoleSwitchConfirm from './components/layout/ConsoleSwitchConfirm.vue'
 import { api, onUnauthorized } from './lib/api'
 import { ensureSessionInitialized } from './lib/session-init'
 import { applyTheme, watchSystemTheme } from './lib/theme'
@@ -64,5 +65,6 @@ onUnmounted(() => {
       正在连接本机核心…
     </div>
     <AppShell v-else :status="status" :degraded="degraded" @refresh="loadStatus" />
+    <ConsoleSwitchConfirm />
   </div>
 </template>

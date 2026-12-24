@@ -8,6 +8,9 @@ import { computed } from 'vue'
 import Icon from '@/components/ui/Icon.vue'
 import ThemeToggle from './ThemeToggle.vue'
 import { route } from '@/lib/router'
+import { requestConsoleSwitch } from '@/lib/console-switch'
+import { sharedConsoleSwitch } from '@/lib/console-switch-state'
+import { hasUnsentDrafts } from '@/lib/chat-drafts'
 
 const props = withDefaults(defineProps<{ status?: any; degraded?: string }>(), {
   status: null,
@@ -20,6 +23,12 @@ const connectionText = computed(() => {
   if (online.value) return "核心已连接"
   return props.degraded ? "离线预览" : "连接中…"
 })
+
+// 有未发送的图文时先提示会丢失并允许取消；没有内容则按默认链接直接跳转。
+function switchLegacy(event: MouseEvent) {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+  if (requestConsoleSwitch(sharedConsoleSwitch, '/', () => hasUnsentDrafts())) event.preventDefault()
+}
 </script>
 
 <template>
@@ -53,6 +62,7 @@ const connectionText = computed(() => {
         href="/"
         aria-label="切回旧版控制台"
         title="切回旧版控制台"
+        @click="switchLegacy"
         class="inline-flex h-8 shrink-0 items-center rounded-lg border border-border px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
       >旧版控制台</a>
       <button

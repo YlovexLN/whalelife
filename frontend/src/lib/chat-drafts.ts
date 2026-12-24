@@ -290,6 +290,14 @@ export function readDraft(drafts: Map<string, Draft>, sessionId: string): Draft 
   return saved ? { text: saved.text, attachments: saved.attachments.slice() } : { text: '', attachments: [] }
 }
 
+/** 是否还有任何会话留着未发送的配文或图片（换版前据此决定是否提示会丢失）。 */
+export function hasUnsentDrafts(drafts: Map<string, Draft> = sessionDrafts): boolean {
+  for (const draft of drafts.values()) {
+    if (String(draft?.text ?? '').trim() || (draft?.attachments?.length ?? 0) > 0) return true
+  }
+  return false
+}
+
 export function pendingFor(state: PendingRounds, session: string): PendingRound[] {
   return state[session] ?? []
 }

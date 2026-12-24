@@ -87,6 +87,10 @@ export interface PersonaSaveSubmission {
 export const sharedPersonaSaveOutcome: {
   version: number
   applied: number
+  /** 正在向服务端核对最新配置的保存回执版本（0 表示没有待核对的结果）。 */
+  verifying: number
+  /** 最近一次核对失败的原因；恢复核对成功后清空。 */
+  verifyError: string
   seq: number
   id: string
   config: any
@@ -101,6 +105,8 @@ export const sharedPersonaSaveOutcome: {
 } = {
   version: 0,
   applied: 0,
+  verifying: 0,
+  verifyError: '',
   seq: 0,
   id: '',
   config: null,
@@ -176,6 +182,34 @@ export function personaSaveKeptLatestList(input: {
   readNow: number
 }): boolean {
   return !!input.skipConfig || !!input.reading || input.readAtSubmit !== input.readNow
+}
+
+/**
+ * 保存回执到达时是否还需要向服务端核对一次配置：
+ * 提交后列表已被重新读取/正在读取，而这份读取的版本与回执不同（可能读到写入之前的旧列表），
+ * 或回执本身没带配置快照。核对完成前，该人格不能拿表单/草稿里的旧字段提交。
+ */
+export function personaSaveNeedsVerify(input: {
+  keptList: boolean
+  hasOutcomeConfig: boolean
+  currentRevision: string
+  outcomeRevision: string
+}): boolean {
+  if (!input.keptList) return false
+  if (!input.hasOutcomeConfig) return true
+  return input.currentRevision !== input.outcomeRevision
+}
+
+/**
+ * 最新列表里该人格的名称与模型。人格存在但未指定专属模型（列表不带 model 或为空）时，
+ * 模型一律按空串（跟随默认）处理，不能沿用旧回执里的模型值。
+ */
+export function personaListMeta(meta: any, fallback: { name: string; model: string }): { name: string; model: string } {
+  if (!meta || typeof meta !== 'object') return { name: fallback.name, model: fallback.model }
+  return {
+    name: String(meta.name ?? fallback.name),
+    model: typeof meta.model === 'string' ? meta.model : '',
+  }
 }
 
 /** 保存回执应用到表单时的字段值（model 用空串表示跟随默认模型）。 */
