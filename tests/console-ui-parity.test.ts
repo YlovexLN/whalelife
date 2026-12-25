@@ -1054,7 +1054,7 @@ test("人格保存核对状态按人格隔离：保存甲不会解除乙的核�
   assert.equal(pd.personaVerifyBlocked(two), false);
 });
 
-test("第24轮：在途保存未回执时草稿名称模型对齐服务端、补充未落盘检测与超时 badInput 拦截", async () => {
+test("第24轮：在途保存未回执时保留草稿名称模型（回执后核对合并）、补充未落盘检测与超时 badInput 拦截", async () => {
   const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
   const cd = await import(new URL("../frontend/src/lib/chat-drafts.ts", import.meta.url).href);
   const ts = await import(new URL("../frontend/src/lib/plugin-timeouts.ts", import.meta.url).href);
@@ -1065,7 +1065,7 @@ test("第24轮：在途保存未回执时草稿名称模型对齐服务端、补
     { name: "合成乙", model: "" },
     inflight,
   );
-  assert.deepEqual(aligned, { name: "合成乙", model: "", prompt: "只补了正文" });
+  assert.deepEqual(aligned, { name: "合成乙更名", model: "chat", prompt: "只补了正文" });
   // 待确认补充：写进 sessionStorage 的不提示，只在内存（配额不足未写入）才提示
   const nudges = [{ session: "s", messageId: "nudge_a123456", text: "补充原文", status: "failed" }];
   assert.equal(cd.pendingNudgesAtRisk(nudges, JSON.stringify(nudges)), false);

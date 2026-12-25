@@ -104,6 +104,8 @@ export interface PersonaSaveOutcomeState {
   configReadAtSubmit: number
   /** 本次是否「保存并启用」：确认提示要根据最终真实的当前聊天人格给出。 */
   activate: boolean
+  /** 最近一次提交的名称/模型快照（用于网络中断恢复后判断用户是否只补写了正文）。 */
+  lastInflightSnapshot?: { name: string; model: string | null }
   notice: string
   /**
    * 从 POST 发出（提交发出）到响应落地或网络中断的全周期在途提交（按人格隔离）：
@@ -215,17 +217,16 @@ export interface SharedPersonaSaveIntent {
 export const sharedPersonaSaveIntents: Map<string, SharedPersonaSaveIntent> = new Map()
 
 /**
- * 有在途保存请求时恢复草稿的安全字段：
- * - 草稿的名称/模型等于在途提交值：说明它只是「已提交但未收到回执」的快照，不得盖过服务端最新列表（另一窗口可能已恢复原名/模型）；
- * - 正文仍保留草稿中的补写（用户输入不丢）。
+ * 有在途保存请求时恢复草稿的安全字段：保留本地草稿当前名称/模型与补写正文（不能提前用服务端旧列表覆盖，否则「写入前暂扣」会丢用户已提交的新名称）。
+ * 防覆盖由「在途期间锁住保存按钮（正文输入不锁）」与「回执到达后核对最新列表合并名称模型」共同保证（P4 与 R24A/B 均成立）。
  */
 export function draftFieldsUnderInFlight(
   draft: { name: string; model: string; prompt: string },
-  listMeta: { name: string; model: string },
+  _listMeta: { name: string; model: string },
   inflight: SharedPersonaSubmitInFlight | undefined,
 ): { name: string; model: string; prompt: string } {
-  if (!inflight) return draft
-  return { name: listMeta.name, model: listMeta.model, prompt: draft.prompt }
+  void _listMeta
+  return { name: draft.name, model: draft.model, prompt: draft.prompt }
 }
 
 /** 该人格是否因核对未完成而暂时禁止保存（重试耗尽后允许保存，由保存动作先重试核对）。 */

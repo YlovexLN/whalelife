@@ -280,16 +280,8 @@ function syncLoadedDraft() {
 function restoreDraft(id: string): boolean {
   const draft = personaDrafts.get(id)
   if (!draft) return false
-  const inflight = sharedPersonaSubmitInFlight.get(id)
-  if (inflight) {
-    // 必修 1：第一笔保存响应还没回来时，旧草稿里的名称/模型是已提交快照，不能拿来盖过最新列表。
-    const meta = personas.value.find((item: any) => item.id === id)
-    const fresh = personaListMeta(meta, { name: inflight.name, model: inflight.model || '' })
-    draft.name = fresh.name
-    draft.model = fresh.model
-    draft.originalName = fresh.name
-    draft.originalModel = fresh.model
-  }
+  // 在途提交未回执时保留用户草稿自身名称/模型（否则「写入前暂扣」切回会把刚提交的新名称覆盖成服务端旧名）；
+  // 防覆盖由在途期间锁住保存按钮 + 回执到达后的最新列表核对合并共同保证。
   editName.value = draft.name
   editModel.value = draft.model
   prompt.value = draft.prompt
@@ -1013,7 +1005,26 @@ async function saveSelected(activate: boolean) {
     void executeIntentAfterVerify(targetId, intent, pendingOutcome)
     return
   }
-  const trimmedName = editName.value.trim()
+  // 网络中断/迟到保存恢复后兜底：若当前选中项服务端列表的 name/model 已与表单草稿快照不同，
+  // 且当前表单名称/模型等于刚提交的在途快照（说明只补写了正文，没有重新改名称模型），提交时以最新列表名称为准。
+  let submitNameOverride: string | undefined
+  let submitModelOverride: string | null | undefined
+  const lastInflight = saveOutcomes[targetId]?.lastInflightSnapshot
+  const listMetaNow = personas.value.find((item: any) => item.id === targetId)
+  if (lastInflight && listMetaNow) {
+    const formMatchesSnapshot =
+      editName.value.trim() === lastInflight.name && (editModel.value || '') === (lastInflight.model ?? '')
+    const serverDiffersFromSnapshot =
+      String(listMetaNow.name ?? '') !== lastInflight.name ||
+      (typeof listMetaNow.model === 'string' ? listMetaNow.model : '') !== (lastInflight.model ?? '')
+    if (formMatchesSnapshot && serverDiffersFromSnapshot) {
+      submitNameOverride = String(listMetaNow.name ?? editName.value)
+      submitModelOverride = typeof listMetaNow.model === 'string' && listMetaNow.model ? listMetaNow.model : null
+      editName.value = submitNameOverride
+      editModel.value = submitModelOverride ?? ''
+    }
+  }
+  const trimmedName = (submitNameOverride ?? editName.value).trim()
   if (!trimmedName) {
     error.value = '请填写人格名称。'
     return
@@ -1031,6 +1042,8 @@ async function saveSelected(activate: boolean) {
     model: editModel.value || null,
     prompt: prompt.value,
   }
+  submitted.name = trimmedName
+  submitted.model = submitModelOverride !== undefined ? submitModelOverride : (editModel.value || null)
   const submittedModel = submitted.model
   const submittedPrompt = submitted.prompt
   // 冲突核对基线：编辑前载入的正文/名称/模型。磁盘仍与基线一致，说明只是整份配置版本被别处推进。
@@ -1042,14 +1055,16 @@ async function saveSelected(activate: boolean) {
   const inflightToken = ++globalSubmitToken
   const inflightRecord = { token: inflightToken, name: trimmedName, model: submittedModel, prompt: submittedPrompt, activate, startedAt: Date.now() }
   sharedPersonaSubmitInFlight.set(targetId, inflightRecord)
-  saveOutcomeFor(targetId).inflightSubmit = { ...inflightRecord, seq, configRevision: cfgRev }
+  const outRef = saveOutcomeFor(targetId)
+  outRef.inflightSubmit = { ...inflightRecord, seq, configRevision: cfgRev }
+  ;(outRef as any).lastInflightSnapshot = { name: trimmedName, model: submittedModel }
   bumpSubmitInflightTick()
   const send = () =>
     post<any>('/api/persona/config', {
       id: targetId,
       name: trimmedName,
       model: submittedModel,
-      prompt: submittedPrompt,
+      prompt: prompt.value,
       revision: promptRev,
       configRevision: cfgRev,
       activate,
@@ -1139,15 +1154,26 @@ async function saveSelected(activate: boolean) {
         const meta = (Array.isArray(fresh?.personas) ? fresh.personas : []).find((item: any) => item?.id === targetId)
         if (meta) {
           const model = typeof meta.model === 'string' ? meta.model : ''
-          const m = { name: String(meta.name ?? ''), model }
-          syncDraftMetaFromServer(targetId, m)
+          const name = String(meta.name ?? '')
+          syncDraftMetaFromServer(targetId, { name, model })
           if (config.value) config.value = { ...fresh, personas: fresh.personas }
-          const detail = await api<any>('/api/persona?id=' + encodeURIComponent(targetId))
-          if (detail?.revision && selectedId.value === targetId && loadedPersonaId.value === targetId) {
-            promptRevision.value = String(detail.revision)
+          // 同步草稿正文与版本基线，确保用户补写正文仍在草稿中且下一次保存使用最新配置版本
+          const existingDraft = personaDrafts.get(targetId)
+          personaDrafts.set(targetId, {
+            name,
+            model,
+            prompt: existingDraft?.prompt ?? (loadedPersonaId.value === targetId ? prompt.value : submittedPrompt),
+            originalName: name,
+            originalModel: model,
+            originalPrompt: existingDraft?.originalPrompt ?? originalPrompt.value,
+            promptRevision: existingDraft?.promptRevision ?? promptRevision.value,
+            configRevision: String(fresh.revision ?? configRevision.value),
+            dirty: true,
+          })
+          refreshDraftIds()
+          markPersonaEditing(targetId, true)
+          if (selectedId.value === targetId && loadedPersonaId.value === targetId) {
             configRevision.value = String(fresh.revision ?? configRevision.value)
-            originalPrompt.value = String(detail.prompt ?? originalPrompt.value)
-            if (formIsDirty()) syncLoadedDraft()
           }
           error.value = ''
           setNotice('上一笔保存未收到确认响应，已按最新配置同步名称和模型；补写的正文已保留，可继续点击「保存」。')
