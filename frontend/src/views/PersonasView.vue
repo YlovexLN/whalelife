@@ -1064,7 +1064,7 @@ async function saveSelected(activate: boolean) {
       id: targetId,
       name: trimmedName,
       model: submittedModel,
-      prompt: prompt.value,
+      prompt: submittedPrompt,
       revision: promptRev,
       configRevision: cfgRev,
       activate,
