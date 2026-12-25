@@ -15,6 +15,7 @@ import CardFooter from '@/components/ui/CardFooter.vue'
 import CardHeader from '@/components/ui/CardHeader.vue'
 import CardTitle from '@/components/ui/CardTitle.vue'
 import ConfirmBar from '@/components/ui/ConfirmBar.vue'
+import PackageProgressBar from '@/components/PackageProgressBar.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import { api, post } from '@/lib/api'
@@ -281,7 +282,8 @@ async function load() {
 }
 
 async function refresh() {
-  if (loading.value || busy.value) return
+  // 主干 v0.1.34：下载/安装期间商店与插件管理保持可用，允许刷新读取列表和进度（后端用插件读取不阻塞传输）。
+  if (loading.value) return
   pending.value = null
   await load()
 }
@@ -799,7 +801,7 @@ onMounted(async () => {
       <Badge v-if="updatesCount" variant="warning">
         可更新 <span class="tabular-nums">{{ updatesCount }}</span>
       </Badge>
-      <Button variant="outline" size="sm" :disabled="loading || busy || checking" @click="refresh">
+      <Button variant="outline" size="sm" :disabled="loading || checking" @click="refresh">
         <Icon name="refresh" />{{ loading ? "读取中…" : "刷新目录" }}
       </Button>
       <Button size="sm" :disabled="loading || busy || checking" @click="checkUpdates">
@@ -808,6 +810,7 @@ onMounted(async () => {
     </template>
   </PageHeader>
 
+  <PackageProgressBar />
   <Alert v-if="error" tone="danger" role="alert" class="mb-3">{{ error }}</Alert>
   <Alert v-if="notice" tone="success" class="mb-3">{{ notice }}</Alert>
   <Alert v-if="missingTarget" tone="warning" class="mb-3">未在当前插件目录中找到「{{ missingTarget }}」。</Alert>

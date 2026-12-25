@@ -20,6 +20,10 @@ export interface ConsoleSwitchLoss {
   pending: boolean
   /** 未保存的人格修改。 */
   persona: boolean
+  /** 只在当前页面可找回的待确认补充消息（未写入会话存储的补充）。 */
+  nudge?: boolean
+  /** 已填写但未提交创建的新建人格草稿。 */
+  create?: boolean
 }
 
 export const CONSOLE_SWITCH_LOSS_TEXT = '当前有未发送的配文或图片，切换控制台后会丢失。'
@@ -33,6 +37,8 @@ export function consoleSwitchLossItems(loss: ConsoleSwitchLoss): string[] {
   if (loss.chat) items.push('未发送的配文或图片')
   if (loss.pending) items.push('只在当前页面可恢复的待确认附件')
   if (loss.persona) items.push('未保存的人格修改')
+  if (loss.nudge) items.push('只在当前页面可找回的补充消息')
+  if (loss.create) items.push('未创建的新建人格草稿')
   return items
 }
 
@@ -50,7 +56,9 @@ export function requestConsoleSwitch(
 ): boolean {
   const result = hasUnsent()
   const loss: ConsoleSwitchLoss =
-    typeof result === 'boolean' ? { chat: result, pending: false, persona: false } : result
+    typeof result === 'boolean'
+      ? { chat: result, pending: false, persona: false }
+      : result
   const text = consoleSwitchLossText(loss)
   if (!text) return false
   state.open = true

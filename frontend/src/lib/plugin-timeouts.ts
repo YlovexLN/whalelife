@@ -78,6 +78,16 @@ export function parsePluginTimeout(raw: string, bounds: TimeoutBounds, allowEmpt
   return { ok: true, value, error: '' }
 }
 
+/** 数字输入框处于 badInput（如只输了 1e 或 -）时，浏览器 value 返回空串但绝不应当作「清空跟随全局」提交。 */
+export function timeoutBadInputError(): string {
+  return '数字尚未输入完整，请补全整数毫秒（或真正清空恢复跟随全局）后再保存。'
+}
+
+/** 判断输入框是否是「未输完的数字」（DOM validity.badInput），隔离 DOM 便于纯函数测试。 */
+export function isTimeoutBadInput(input: { validity?: { badInput?: boolean } } | null | undefined): boolean {
+  return input?.validity?.badInput === true
+}
+
 export function timeoutFieldValue(value: number | null | undefined): string {
   return value === undefined || value === null ? '' : String(value)
 }

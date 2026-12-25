@@ -13,6 +13,7 @@ import Select from '@/components/ui/Select.vue'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import {
+  sessionNudgesMemory,
   clearPendingRound as clearPendingEntry,
   composeRestoredCaption,
   landedExternalIds,
@@ -163,7 +164,12 @@ const renaming = ref(false)
 const renameError = ref("")
 
 // 本轮补充（append）持久化跟踪：按 messageId 绑定发起会话，断线/刷新后可与历史对账或手动恢复。
-const pendingNudges = ref<PendingNudge[]>(readNudgesStorage())
+// 内存副本放在模块级共享：写入 sessionStorage 因空间不足失败时，切换页面组件卸载也不会丢补充原文。
+if (!sessionNudgesMemory.loaded) {
+  sessionNudgesMemory.list = readNudgesStorage()
+  sessionNudgesMemory.loaded = true
+}
+const pendingNudges = ref<PendingNudge[]>(sessionNudgesMemory.list)
 const nudgeSaveFailed = ref(false)
 const currentUnsentAppends = computed(() => visiblePendingNudges(pendingNudges.value, sessionId.value))
 
@@ -176,6 +182,7 @@ function readNudgesStorage(): PendingNudge[] {
 }
 
 function saveNudgesStorage(list: PendingNudge[] = pendingNudges.value) {
+  sessionNudgesMemory.list = list
   try {
     if (list.length) window.sessionStorage.setItem(NUDGE_STORAGE_KEY, JSON.stringify(list))
     else window.sessionStorage.removeItem(NUDGE_STORAGE_KEY)
@@ -1086,10 +1093,8 @@ function finishTurn(data: any) {
       })
     }
   }
-  // 本轮确认完成：按 clientMessageId 清掉同一次发送的待确认附件。
-  if (data && typeof data.clientMessageId === "string" && data.clientMessageId === pending.clientMessageId) {
-    clearPendingRound(pending.sessionId, pending.clientMessageId)
-  }
+  // 本轮确认完成：按 clientMessageId 清掉同一次发送的待确认附件（含发出后立即记入的保护候选）。
+  clearPendingRound(pending.sessionId, pending.clientMessageId)
   clearTurn()
   scheduleStick()
   void refreshSessions()
@@ -1579,6 +1584,9 @@ function send() {
     if (activePersona.value) payload.persona = activePersona.value
     if (images.length) payload.images = images
     ws.send(JSON.stringify(payload))
+    // 必修 4：图文发出后立即记入待确认保护候选（仅落盘，不额外发消息、不自动重发）。
+    // 收到 done 或历史对账命中 clientMessageId 时自动核销；未确认期间换版/切页可直接恢复或按落盘状态提示。
+    rememberPendingRound(pendingSend.value)
   } catch (caught: any) {
     messages.value = messages.value.filter((item) => item.key !== clientMessageId)
     composer.value = text

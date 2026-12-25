@@ -1054,3 +1054,47 @@ test("人格保存核对状态按人格隔离：保存甲不会解除乙的核�
   assert.equal(pd.personaVerifyBlocked(two), false);
 });
 
+test("第24轮：在途保存未回执时草稿名称模型对齐服务端、补充未落盘检测与超时 badInput 拦截", async () => {
+  const pd = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const cd = await import(new URL("../frontend/src/lib/chat-drafts.ts", import.meta.url).href);
+  const ts = await import(new URL("../frontend/src/lib/plugin-timeouts.ts", import.meta.url).href);
+  // 在途提交时，即使草稿里是「合成乙更名/chat」，对齐后名称/模型必须采用最新服务端列表值，补写正文保留。
+  const inflight = { token: 1, name: "合成乙更名", model: "chat", prompt: "初始乙", activate: true, startedAt: Date.now() };
+  const aligned = pd.draftFieldsUnderInFlight(
+    { name: "合成乙更名", model: "chat", prompt: "只补了正文" },
+    { name: "合成乙", model: "" },
+    inflight,
+  );
+  assert.deepEqual(aligned, { name: "合成乙", model: "", prompt: "只补了正文" });
+  // 待确认补充：写进 sessionStorage 的不提示，只在内存（配额不足未写入）才提示
+  const nudges = [{ session: "s", messageId: "nudge_a123456", text: "补充原文", status: "failed" }];
+  assert.equal(cd.pendingNudgesAtRisk(nudges, JSON.stringify(nudges)), false);
+  assert.equal(cd.pendingNudgesAtRisk(nudges, "[]"), true);
+  assert.equal(cd.pendingNudgesAtRisk(nudges, null), true);
+  assert.equal(cd.pendingNudgesAtRisk([], null), false);
+  // badInput=true 时即使 value 是空串也不算清空
+  assert.equal(ts.isTimeoutBadInput({ validity: { badInput: true } }), true);
+  assert.equal(ts.isTimeoutBadInput({ validity: { badInput: false } }), false);
+  assert.equal(ts.isTimeoutBadInput(null), false);
+});
+
+test("第24轮：休眠内存标签、保存载荷与下载进度格式化对齐主干", async () => {
+  const hib = await import(new URL("../frontend/src/lib/plugin-hibernation.ts", import.meta.url).href);
+  const prog = await import(new URL("../frontend/src/lib/package-progress.ts", import.meta.url).href);
+  assert.equal(hib.hibernationMemoryLabel({ id: "a", state: "sleeping" }), "内存已释放");
+  assert.equal(hib.hibernationMemoryLabel({ id: "a", state: "inactive" }), "内存 —");
+  assert.equal(hib.hibernationMemoryLabel({ id: "a", state: "running", rssBytes: 10 * 1048576 }), "内存 10.0 MiB");
+  assert.equal(hib.hibernationMemoryLabel({ id: "a", state: "running" }), "内存暂无数据");
+  assert.equal(hib.validIdleMinutes("5"), 5);
+  assert.equal(hib.validIdleMinutes("0"), null);
+  assert.equal(hib.validIdleMinutes("1.5"), null);
+  const snap: any = { revision: "r1", enabled: true, idleMinutes: 5, alwaysOn: ["off", "keep"], plugins: [{ id: "keep", eligible: true }, { id: "other", eligible: true }, { id: "off", eligible: false }] };
+  const payload = hib.buildHibernationSavePayload(snap, false, 10, ["other"]);
+  assert.deepEqual(payload, { revision: "r1", enabled: false, idleMinutes: 10, alwaysOn: ["off", "other"] });
+  const v = prog.packageProgressView({ id: "x", name: "演示", action: "install", phase: "downloading", receivedBytes: 512 * 1024, totalBytes: 1024 * 1024, bytesPerSecond: 256 * 1024 });
+  assert.equal(v?.percent, 50);
+  assert.equal(v?.speedText, "256.0 KB/s");
+  assert.equal(v?.label, "正在下载 演示");
+  assert.equal(prog.packageProgressView(null), null);
+});
+

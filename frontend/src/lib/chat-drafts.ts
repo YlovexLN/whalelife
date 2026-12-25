@@ -299,6 +299,28 @@ export function hasUnsentDrafts(drafts: Map<string, Draft> = sessionDrafts): boo
 }
 
 /**
+ * 进程内共享的补充消息内存副本：sessionStorage 空间不足写失败时，组件卸载也不能丢掉原文，
+ * 切页回来后仍可在「未送达的补充」里查看原文或点「放回输入框」。
+ */
+export const sessionNudgesMemory: { list: PendingNudge[]; loaded: boolean } = { list: [], loaded: false }
+
+/**
+ * 判断待确认补充消息是否只在当前页面可找回（未写入 sessionStorage 或存储条目缺少对应 messageId/text）：
+ * - 已完整写入 sessionStorage 的补充换版后能自动恢复，不需要提示；
+ * - 内存里还有、sessionStorage 里没有（写失败/配额不足）的补充，换版会丢，需要先提示并允许取消。
+ */
+export function pendingNudgesAtRisk(list: PendingNudge[], storedRaw: string | null | undefined): boolean {
+  const active = list.filter((item) => item && item.text.trim())
+  if (!active.length) return false
+  const persisted = parsePendingNudges(storedRaw)
+  for (const item of active) {
+    const found = persisted.some((entry) => entry.messageId === item.messageId && entry.text === item.text)
+    if (!found) return true
+  }
+  return false
+}
+
+/**
  * 待确认附件是否只在当前页面可恢复：轮次里还有图只在内存（已降级）或写入会话存储失败，
  * 换版（整页跳转）后无法恢复，需要先提示。完整写入 sessionStorage 的记录换版后仍能恢复，无需提示；
  * 内存里已无图（上一版已降级）只剩配文时，配文已落盘即不再提示。

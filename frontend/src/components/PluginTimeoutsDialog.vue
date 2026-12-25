@@ -9,6 +9,7 @@ import Button from '@/components/ui/Button.vue'
 import Icon from '@/components/ui/Icon.vue'
 import { api, post } from '@/lib/api'
 import {
+  isTimeoutBadInput,
   mergeTimeoutField,
   parsePluginTimeout,
   pluginTimeoutInfo,
@@ -17,6 +18,7 @@ import {
   timeoutFieldValue,
   type PluginTimeoutView,
   type TimeoutDraftField,
+  timeoutBadInputError,
 } from '@/lib/plugin-timeouts'
 
 const props = withDefaults(defineProps<{ open?: boolean; status?: any }>(), { open: false, status: null })
@@ -143,9 +145,35 @@ async function reread(): Promise<PluginTimeoutView | null> {
   }
 }
 
+// 非响应式记录每次原生 input 事件瞬间的 badInput：避免 v-model 回写 input.value 时浏览器清掉 badInput 标志。
+const lastBadInputBySelector = new Map<string, boolean>()
+function recordBadInput(key: string, event: Event) {
+  const target = event.target as HTMLInputElement | null
+  lastBadInputBySelector.set(key, target?.validity?.badInput === true)
+}
+function wasBadInputOnLastEdit(key: string): boolean {
+  return lastBadInputBySelector.get(key) === true
+}
+
+function pluginTimeoutSelector(id: string): string {
+  return 'input[data-plugin-timeout="' + CSS.escape(id) + '"]'
+}
+
+function timeoutInputEl(selector: string): HTMLInputElement | null {
+  const root = document.getElementById('plugin-timeouts-dialog')
+  const el = (root ?? document).querySelector(selector)
+  return el && el.tagName === 'INPUT' ? (el as HTMLInputElement) : null
+}
+
 async function saveGlobal() {
   if (!data.value || busy.value) return
-  const parsed = parsePluginTimeout(globalField.draft, data.value.bounds, false)
+  const globalEl = timeoutInputEl('#plugin-timeout-global')
+  // 必修 6：Chrome 输入 1e 或 - 时 value 变成空串但 badInput=true，不能当成清空保存
+  if (wasBadInputOnLastEdit('#plugin-timeout-global') || isTimeoutBadInput(globalEl)) {
+    say(timeoutBadInputError(), true)
+    return
+  }
+  const parsed = parsePluginTimeout(globalEl ? globalEl.value : globalField.draft, data.value.bounds, false)
   if (!parsed.ok) {
     say(parsed.error, true)
     return
@@ -182,7 +210,15 @@ async function savePlugin(plugin: any) {
   const id = String(plugin?.id ?? '')
   const field = fields[id]
   if (!field) return
-  const parsed = parsePluginTimeout(field.draft, data.value.bounds, true)
+  const sel = pluginTimeoutSelector(id)
+  const inputEl = timeoutInputEl(sel)
+  // 必修 6：未输完的数字（badInput=true）不写入、不重载，提示补全
+  if (wasBadInputOnLastEdit(sel) || isTimeoutBadInput(inputEl)) {
+    say(timeoutBadInputError(), true)
+    return
+  }
+  const rawDraft = inputEl ? inputEl.value : field.draft
+  const parsed = parsePluginTimeout(rawDraft, data.value.bounds, true)
   if (!parsed.ok) {
     say(parsed.error, true)
     return
@@ -277,6 +313,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             <input
               id="plugin-timeout-global"
               v-model="globalField.draft"
+              @input="recordBadInput('#plugin-timeout-global', $event)"
               type="number"
               :min="data.bounds.min"
               :max="data.bounds.max"
@@ -321,6 +358,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               </div>
               <input
                 v-model="fields[plugin.id].draft"
+                @input="recordBadInput(pluginTimeoutSelector(plugin.id), $event)"
                 type="number"
                 :min="data.bounds.min"
                 :max="data.bounds.max"

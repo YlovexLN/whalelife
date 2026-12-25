@@ -40,6 +40,10 @@ import {
 } from '@/lib/marketplace'
 import { navigate, navigateHash } from '@/lib/router'
 import PluginTimeoutsDialog from '@/components/PluginTimeoutsDialog.vue'
+import PluginHibernationDialog from '@/components/PluginHibernationDialog.vue'
+import PackageProgressBar from '@/components/PackageProgressBar.vue'
+import { hibernationMemoryLabel, hibernationStateLabel } from '@/lib/plugin-hibernation'
+import { hibernationPluginOf, refreshHibernationState, sharedHibernation } from '@/lib/hibernation-state'
 
 type CatalogCommunityEntry = {
   id: string
@@ -519,7 +523,21 @@ watch(
 
 onMounted(() => {
   void loadCommunityIcons()
+  void refreshHibernationState()
 })
+
+function pluginBadgeLabel(plugin: any) {
+  return hibernationStateLabel(hibernationPluginOf(plugin.id), label(plugin))
+}
+function pluginBadgeTone(plugin: any) {
+  const hibState = hibernationPluginOf(plugin.id)?.state
+  if (hibState === 'sleeping' || hibState === 'waking' || hibState === 'sleeping-pending') return 'secondary'
+  return tone(plugin)
+}
+function pluginMemoryText(id: string) {
+  if (!sharedHibernation.loaded || !sharedHibernation.data) return ''
+  return hibernationMemoryLabel(hibernationPluginOf(id))
+}
 </script>
 
 <template>
@@ -532,7 +550,8 @@ onMounted(() => {
       <Badge variant="secondary">
         <span class="tabular-nums">{{ plugins.length }}</span> 个插件
       </Badge>
-      <Button variant="outline" size="sm" @click="emit('refresh')"><Icon name="refresh" />刷新</Button>
+      <Button variant="outline" size="sm" @click="emit('refresh'); void refreshHibernationState()"><Icon name="refresh" />刷新</Button>
+      <PluginHibernationDialog :status="status" @saved="emit('refresh'); void refreshHibernationState()" />
       <Button
         id="plugin-timeouts-open"
         variant="outline"
@@ -544,6 +563,7 @@ onMounted(() => {
     </template>
   </PageHeader>
 
+  <PackageProgressBar />
   <p v-if="failure" role="alert" class="mb-4 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">
     {{ failure }}
   </p>
@@ -738,11 +758,12 @@ onMounted(() => {
               </span>
               <CardTitle class="min-w-0 truncate">{{ group.plugin.name || group.plugin.id }}</CardTitle>
             </div>
-            <Badge :variant="tone(group.plugin)" class="shrink-0">{{ label(group.plugin) }}</Badge>
+            <Badge :variant="pluginBadgeTone(group.plugin)" class="shrink-0">{{ pluginBadgeLabel(group.plugin) }}</Badge>
           </div>
           <CardDescription class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <span class="break-all font-mono">{{ group.plugin.id }}</span>
             <span v-if="group.plugin.version" class="font-mono tabular-nums">v{{ group.plugin.version }}</span>
+            <span v-if="canManage(group.plugin)" :data-plugin-rss="group.plugin.id" class="text-[11px] tabular-nums text-muted-foreground">{{ pluginMemoryText(group.plugin.id) }}</span>
             <Badge v-if="group.plugin.builtin" variant="outline">内置</Badge>
             <Badge v-if="group.children.length" variant="secondary">
               <span class="tabular-nums">{{ group.children.length }}</span> 个子插件

@@ -1518,14 +1518,36 @@ class ConsoleApp {
     const items = [];
     const box = $("chat-input");
     const text = (box && box.value) || this.state.chatDraft || "";
-    if (String(text).trim() || this.composerImages().length || this.unsentNudges.length ||
+    if (String(text).trim() || this.composerImages().length ||
         (this.chatDrafts && [...this.chatDrafts.values()].some(value => String(value || "").trim()))) {
       items.push("未发送的配文或图片");
     }
     if (this.pendingAttachmentsAtRisk()) items.push("只在当前页面可恢复的待确认附件");
+    // 建议 1：只有待确认补充消息未落盘时，明确提示补充消息而不是「配文或图片」。
+    if (this.pendingNudgesAtRisk()) {
+      if (items.length === 1 && items[0] === "未发送的配文或图片") items.pop();
+      items.push("待确认的补充消息");
+    }
     const drafts = this.state.personaDrafts || {};
-    if (Object.values(drafts).some(draft => draft?.dirty)) items.push("未保存的人格修改");
+    // 建议 2：只有实际输入了内容的新建草稿才提示；空白新建不误报。
+    const hasDirtyDraft = Object.entries(drafts).some(([key, draft]) => {
+      if (!draft?.dirty) return false;
+      if (key === "new" && !String(draft.name || "").trim() && !draft.model && !String(draft.prompt || "").trim()) return false;
+      return true;
+    });
+    if (hasDirtyDraft) items.push("未保存的人格修改");
     return items;
+  }
+  // 内存中的待确认补充未写入 sessionStorage（配额不足等）时，换版后无法恢复或取回。
+  pendingNudgesAtRisk() {
+    const list = (this.nudges || []).filter((entry) => entry && entry.text && entry.status !== "accepted");
+    if (!list.length) return false;
+    try {
+      const stored = JSON.parse(sessionStorage.getItem("whalelife.pendingNudges") || "[]");
+      return list.some((entry) => !stored.some((row) => row?.messageId === entry.messageId && row?.text === entry.text));
+    } catch {
+      return true;
+    }
   }
   // 待确认附件只在内存里（已降级）或写入会话存储失败：换版后无法恢复。
   pendingAttachmentsAtRisk() {
@@ -1758,6 +1780,9 @@ class ConsoleApp {
     this.state.messages.push({ role: "user", text, images: images.map((image) => image.dataUrl) });
     // 记下这一条，服务端没接住时好把原文放回输入框
     this.pendingSend = { text, images, index: this.state.messages.length - 1, session: this.state.session, clientId };
+    // 必修 4：图文发出后立即落盘为待确认保护候选（不额外发消息）；收到 done 或历史对账命中 clientId 时自动清除。
+    // 未确认期间换版若存储完整可直接恢复，若存储失败则提示可取消并在待确认栏保留图片。
+    this.rememberPendingAttachments(this.pendingSend);
     this.state.chatBusy = true;
     this.state.chatDraft = "";
     this.state.pendingImages = [];

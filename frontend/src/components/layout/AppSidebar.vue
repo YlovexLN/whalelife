@@ -11,24 +11,30 @@ import { navigation, navigate, routeId, pluginHash } from '@/lib/router'
 import { cn } from '@/lib/utils'
 import { requestConsoleSwitch } from '@/lib/console-switch'
 import { sharedConsoleSwitch } from '@/lib/console-switch-state'
-import { hasUnsentDrafts, PENDING_SHARED_KEY, pendingRoundsAtRisk, sessionPendingMemory } from '@/lib/chat-drafts'
-import { sharedPersonaDrafts } from '@/lib/persona-drafts'
+import { hasUnsentDrafts, NUDGE_STORAGE_KEY, pendingNudgesAtRisk, PENDING_SHARED_KEY, pendingRoundsAtRisk, sessionNudgesMemory, sessionPendingMemory } from '@/lib/chat-drafts'
+import { sharedPersonaCreateDraft, sharedPersonaDrafts } from '@/lib/persona-drafts'
 
 const props = withDefaults(defineProps<{ open?: boolean; status?: any }>(), { open: false, status: null })
 const emit = defineEmits<{ (event: "close"): void }>()
 
-// 换版会丢什么：未发送的配文/图片（含纯图）、只在本页面的待确认附件、未保存的人格修改。
+// 换版会丢什么：未发送的配文/图片（含纯图）、只在本页面的待确认附件或补充、未保存人格修改、未创建的新建草稿。
 function switchLoss() {
   let stored: string | null = null
+  let storedNudges: string | null = null
   try {
     stored = window.sessionStorage.getItem(PENDING_SHARED_KEY)
+    storedNudges = window.sessionStorage.getItem(NUDGE_STORAGE_KEY)
   } catch {
     stored = null
   }
+  const cd = sharedPersonaCreateDraft
+  const hasCreate = cd.name.trim() !== '' || cd.model !== '' || cd.prompt.trim() !== ''
   return {
     chat: hasUnsentDrafts(),
     pending: pendingRoundsAtRisk(sessionPendingMemory.state, stored),
     persona: sharedPersonaDrafts.size > 0,
+    nudge: pendingNudgesAtRisk(sessionNudgesMemory.list, storedNudges),
+    create: hasCreate,
   }
 }
 
